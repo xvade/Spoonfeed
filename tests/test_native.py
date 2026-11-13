@@ -235,6 +235,78 @@ class NativeWindowTests(unittest.TestCase):
             self.assertEqual(window.store.get_task(midnight.id).defer_at, next_local_midnight(view_time))
             window.close()
 
+    def test_rescheduled_overdue_task_can_be_deferred_from_button_or_dialog(self) -> None:
+        """Exercise the full edit-then-defer flow with a closed child's old due date."""
+        for method in ("button", "dialog"):
+            with self.subTest(method=method), TemporaryDirectory() as directory:
+                now = utc_now().replace(microsecond=0)
+                window = SpoonfeedWindow(Path(directory) / "tasks.db")
+                self.addCleanup(window.close)
+                old_due = now - timedelta(days=1)
+                task = window.store.create_task(
+                    "Reschedule me", created_at=now - timedelta(days=2), due_at=old_due,
+                )
+                child = window.store.create_task(
+                    "Finished child", parent_id=task.id,
+                    created_at=task.created_at, due_at=old_due,
+                )
+                window.store.complete_task(child.id, old_due - timedelta(hours=1))
+                dialog = TaskDialog(window, task)
+                new_due = now + timedelta(days=1)
+                dialog.due_input.setDateTime(QDateTime.fromSecsSinceEpoch(int(new_due.timestamp())))
+                with (
+                    patch("spoonfeed.native.TaskDialog", return_value=dialog),
+                    patch.object(dialog, "exec", return_value=QDialog.DialogCode.Accepted),
+                    patch("spoonfeed.native.QMessageBox.warning") as warning,
+                ):
+                    window.open_edit(task)
+                    warning.assert_not_called()
+                self.assertEqual(window.store.get_task(task.id).due_at, new_due)
+
+                until = now + timedelta(hours=1)
+                if method == "button":
+                    row = next(row for row in self._visible_rows(window) if row.task.id == task.id)
+                    button = next(button for button in row.findChildren(QPushButton) if button.text() == "+1 hour")
+                    with patch("spoonfeed.native.utc_now", return_value=now):
+                        button.click()
+                else:
+                    dialog = TaskDialog(window, window.store.get_task(task.id))
+                    dialog.defer_input.setDateTime(QDateTime.fromSecsSinceEpoch(int(until.timestamp())))
+                    with (
+                        patch("spoonfeed.native.TaskDialog", return_value=dialog),
+                        patch.object(dialog, "exec", return_value=QDialog.DialogCode.Accepted),
+                        patch("spoonfeed.native.QMessageBox.warning") as warning,
+                    ):
+                        window.open_edit(window.store.get_task(task.id))
+                        warning.assert_not_called()
+
+                deferred = window.store.get_task(task.id)
+                self.assertEqual(deferred.defer_at, until)
+                self.assertEqual(deferred.due_at, new_due)
+                self.assertNotIn(task.id, [row.task.id for row in self._visible_rows(window)])
+                window.close()
+
+    def test_defer_button_explains_an_active_related_deadline(self) -> None:
+        with TemporaryDirectory() as directory:
+            window = SpoonfeedWindow(Path(directory) / "tasks.db")
+            self.addCleanup(window.close)
+            task = window.store.create_task("Parent")
+            window.store.create_task(
+                "Active child", parent_id=task.id, due_at=utc_now() + timedelta(minutes=30),
+            )
+            window.refresh()
+            row = next(row for row in self._visible_rows(window) if row.task.id == task.id)
+            button = next(button for button in row.findChildren(QPushButton) if button.text() == "+1 hour")
+
+            with patch("spoonfeed.native.QMessageBox.warning") as warning:
+                button.click()
+
+            warning.assert_called_once_with(
+                window, "Could not defer task", "Cannot defer a task until or past an affected due date",
+            )
+            self.assertEqual(window.store.get_task(task.id), task)
+            window.close()
+
     def test_show_successors_marks_both_ends_of_a_dependency(self) -> None:
         with TemporaryDirectory() as directory:
             window = SpoonfeedWindow(Path(directory) / "tasks.db")

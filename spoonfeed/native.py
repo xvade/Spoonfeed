@@ -985,7 +985,13 @@ class SpoonfeedWindow(QMainWindow):
     def defer_task(self, task: Task) -> None:
         view_time = self._view_as_of_time()
         target = next_local_midnight(view_time) if self.shift_held else view_time + timedelta(hours=1)
-        self.store.defer_task(task.id, target, occurrence_at=task.occurrence_at)
+        try:
+            self.store.defer_task(task.id, target, occurrence_at=task.occurrence_at)
+        except ValueError as error:
+            # Match the edit dialog's feedback when an active deadline blocks
+            # a button action instead of leaking the error out of Qt's slot.
+            QMessageBox.warning(self, "Could not defer task", str(error))
+            return
         self.refresh()
 
     def closeEvent(self, event: QEvent) -> None:  # noqa: N802 (Qt naming convention)

@@ -695,14 +695,17 @@ class TaskStore:
             raise ValueError("A parent cannot be closed until all subtasks are closed")
 
     def _validate_deferral(self, until: datetime, due_at: Optional[datetime], task_id: Optional[int] = None) -> None:
-        """Reject a defer that would hide a task, child, or successor past due."""
+        """Reject a defer that would hide a task or an active relative past due."""
         due_dates = [due_at] if due_at is not None else []
         if task_id is not None:
             related_ids = self._descendant_ids(task_id) | self._successor_ids(task_id)
             if related_ids:
                 placeholders = ", ".join("?" for _ in related_ids)
+                # Closed tasks remain in the relationship graph for history,
+                # but deferring a task cannot hide those finished relatives.
                 rows = self.connection.execute(
-                    f"SELECT due_at FROM tasks WHERE id IN ({placeholders}) AND due_at IS NOT NULL",
+                    f"SELECT due_at FROM tasks WHERE id IN ({placeholders}) AND due_at IS NOT NULL "
+                    "AND completed_at IS NULL AND deleted_at IS NULL",
                     tuple(related_ids),
                 ).fetchall()
                 due_dates.extend(from_storage(row["due_at"]) for row in rows)

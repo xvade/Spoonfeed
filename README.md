@@ -104,6 +104,8 @@ repeat intervals if their old application used a different time unit.
   all, low-energy, or non-low-energy tasks.
 - Enable **Set due date** in the task form to prevent any defer action that
   would hide the task—or an affected subtask or successor—at/after its deadline.
+  Completed and deleted related tasks do not block deferral. Active related
+  deadlines still apply when you change the task's own due date.
 
 All timestamps are stored in UTC, while the native form accepts and shows local
 time.

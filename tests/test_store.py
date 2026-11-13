@@ -407,6 +407,68 @@ class TaskStoreTests(unittest.TestCase):
         recent = self.store.list_visible(NOW + timedelta(minutes=10), recent_closed_since=NOW)
         self.assertEqual([item.title for item in recent if not item.is_active], ["Closed"])
 
+    def test_rescheduled_overdue_task_ignores_closed_related_deadlines(self) -> None:
+        """Historical related deadlines must not prevent a fresh display time."""
+        for relationship in ("parent_id", "predecessor_id"):
+            for close_method in ("complete_task", "delete_task"):
+                for method in ("defer_task", "update_task"):
+                    with self.subTest(relationship=relationship, closed=close_method, method=method):
+                        created = NOW - timedelta(days=2)
+                        old_due = NOW - timedelta(days=1)
+                        new_due = NOW + timedelta(days=1)
+                        task = self.store.create_task("Rescheduled", created_at=created, due_at=old_due)
+                        related = self.store.create_task(
+                            "Historical deadline", created_at=created, due_at=old_due,
+                            **{relationship: task.id},
+                        )
+                        getattr(self.store, close_method)(related.id, old_due - timedelta(hours=1))
+                        task = self.store.update_task(
+                            task.id, task.title, task.notes, task.defer_at, due_at=new_due,
+                        )
+
+                        def defer(until: datetime):
+                            if method == "defer_task":
+                                return self.store.defer_task(task.id, until)
+                            return self.store.update_task(
+                                task.id, task.title, task.notes, until, due_at=new_due,
+                            )
+
+                        until = NOW + timedelta(hours=1)
+                        deferred = defer(until)
+                        self.assertEqual(deferred.defer_at, until)
+                        self.assertEqual(deferred.due_at, new_due)
+                        self.assertNotIn(task.id, [item.id for item in self.store.list_visible(NOW)])
+                        self.assertIn(task.id, [item.id for item in self.store.list_visible(until)])
+                        # The replacement deadline still protects the task itself.
+                        with self.assertRaisesRegex(ValueError, "due date"):
+                            defer(new_due)
+                        self.assertEqual(self.store.get_task(task.id), deferred)
+
+    def test_rescheduled_overdue_task_still_respects_active_related_deadlines(self) -> None:
+        for relationship in ("parent_id", "predecessor_id"):
+            for method in ("defer_task", "update_task"):
+                with self.subTest(relationship=relationship, method=method):
+                    created = NOW - timedelta(days=2)
+                    old_due = NOW - timedelta(days=1)
+                    new_due = NOW + timedelta(days=1)
+                    task = self.store.create_task("Rescheduled", created_at=created, due_at=old_due)
+                    self.store.create_task(
+                        "Still active", created_at=created, due_at=old_due,
+                        **{relationship: task.id},
+                    )
+                    task = self.store.update_task(
+                        task.id, task.title, task.notes, task.defer_at, due_at=new_due,
+                    )
+
+                    with self.assertRaisesRegex(ValueError, "due date"):
+                        if method == "defer_task":
+                            self.store.defer_task(task.id, NOW + timedelta(hours=1))
+                        else:
+                            self.store.update_task(
+                                task.id, task.title, task.notes, NOW + timedelta(hours=1), due_at=new_due,
+                            )
+                    self.assertEqual(self.store.get_task(task.id), task)
+
     def test_due_dates_block_deferring_task_parent_or_predecessor_past_deadline(self) -> None:
         own_due = self.store.create_task("Own due", due_at=NOW + timedelta(hours=1), created_at=NOW)
         with self.assertRaisesRegex(ValueError, "due date"):

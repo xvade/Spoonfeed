@@ -2,6 +2,12 @@
 
 ## Completed in this pass
 
+- Fixed rescheduled overdue tasks being blocked from deferral by expired due
+  dates on completed/deleted subtasks or successors. Both **+1 hour** and manual
+  display-time edits now ignore closed relatives; the task's own deadline and
+  active related deadlines still apply. Button refusals now show a native
+  warning, matching the edit dialog. Storage and offscreen UI regressions cover
+  the reschedule/defer sequence and continued active-deadline enforcement.
 - Replaced the unavailable Tk/web fallback with a native PySide6 (Qt) desktop
   application launched by `app.py`. The dependency is pinned in
   `requirements.txt` and installed into the local `.venv`.
