@@ -269,14 +269,6 @@ Everything xvade requested on 2026-12-31 is done; see the top of this file.
 
 Known follow-ups found while reading the code, none of them started:
 
-- [ ] Repeating tasks count in fixed lengths of time: "every 1 days" is every
-  86,400 seconds from the start time. Across a daylight-saving change the
-  occurrences therefore move by an hour on the clock (a 09:00 daily task
-  started in winter turns up at 10:00 in summer). Whether "days" should mean
-  "the same time on the clock each day" is xvade's decision; asked
-  2026-12-31, not yet answered. It would change `occurrence_index` and the
-  gap arithmetic in `_visible_occurrences`, which rely on a fixed interval.
-
 - [ ] Undo/redo stores a full copy of every table for each change
   (`TaskStore._snapshot`), so memory use grows with the number of changes made
   in a session times the size of the database. Record a per-change diff, or
@@ -303,6 +295,12 @@ Known follow-ups found while reading the code, none of them started:
   should go back to "all" in that case.
 
 ## How repeating occurrences are computed
+
+Decided by xvade on 2026-12-31: leave repeating tasks as they are across
+daylight-saving changes. "Every 1 days" is every 86,400 seconds from the start
+time, so the occurrences move by an hour on the clock when the clocks change
+(a 09:00 daily task started in winter turns up at 10:00 in summer). This is
+known and intended; do not "fix" it.
 
 - `TaskStore._visible_occurrences` numbers a series' due occurrences from 0
   and turns the stored completed/deleted rows into sorted indexes
