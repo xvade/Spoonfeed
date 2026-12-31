@@ -30,7 +30,12 @@ _SNAPSHOT_TABLES = (
     ("occurrence_tags", "task_id, occurrence_at"),
     ("tag_changes", "id"),
     ("daily_task_stars", "task_id, occurrence_at"),
+    ("settings", "name"),
 )
+
+# The ``settings`` row holding the hotkey of "untagged", which has no row in
+# ``tags`` to keep it in.
+_UNTAGGED_HOTKEY_SETTING = "untagged_hotkey"
 
 # The ``cause`` of a tag change: the user gave the task another tag, or the
 # tag it had was deleted from under it.
@@ -73,6 +78,9 @@ class Tag:
 
     id: int
     name: str
+    # The key that switches the list to this tag alone: one of A-Z or 0-9,
+    # stored in upper case, or ``None`` when no key is assigned.
+    hotkey: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -237,7 +245,20 @@ class TaskStore:
             CREATE TABLE IF NOT EXISTS tags (
                 id INTEGER PRIMARY KEY,
                 name TEXT NOT NULL UNIQUE COLLATE NOCASE CHECK(length(trim(name)) > 0),
-                created_at TEXT NOT NULL
+                created_at TEXT NOT NULL,
+                hotkey TEXT
+            )
+            """
+        )
+        tag_columns = {row["name"] for row in self.connection.execute("PRAGMA table_info(tags)")}
+        if "hotkey" not in tag_columns:
+            self.connection.execute("ALTER TABLE tags ADD COLUMN hotkey TEXT")
+        # Small per-database values that belong to no single task or tag.
+        self.connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS settings (
+                name TEXT PRIMARY KEY,
+                value TEXT
             )
             """
         )
@@ -772,8 +793,61 @@ class TaskStore:
 
     def list_tags(self) -> list[Tag]:
         """Return every tag the user has made, in alphabetical order."""
-        rows = self.connection.execute("SELECT id, name FROM tags ORDER BY name COLLATE NOCASE, id").fetchall()
-        return [Tag(id=row["id"], name=row["name"]) for row in rows]
+        rows = self.connection.execute(
+            "SELECT id, name, hotkey FROM tags ORDER BY name COLLATE NOCASE, id"
+        ).fetchall()
+        return [Tag(id=row["id"], name=row["name"], hotkey=row["hotkey"]) for row in rows]
+
+    def tag_hotkeys(self) -> dict[str, Optional[int]]:
+        """Return every assigned hotkey and the tag it selects.
+
+        Keys are upper-case characters. A value of ``None`` is "untagged",
+        which can have a hotkey like any other tag.
+        """
+        hotkeys: dict[str, Optional[int]] = {
+            row["hotkey"]: row["id"]
+            for row in self.connection.execute("SELECT id, hotkey FROM tags WHERE hotkey IS NOT NULL")
+        }
+        untagged = self.connection.execute(
+            "SELECT value FROM settings WHERE name = ?", (_UNTAGGED_HOTKEY_SETTING,)
+        ).fetchone()
+        if untagged is not None and untagged["value"]:
+            hotkeys[untagged["value"]] = None
+        return hotkeys
+
+    def set_tag_hotkey(self, tag_id: Optional[int], hotkey: Optional[str]) -> Optional[str]:
+        """Assign a tag's hotkey, or clear it with ``None`` or an empty string.
+
+        ``tag_id`` of ``None`` is "untagged". A hotkey is one letter or digit;
+        letter case does not matter. Two tags cannot share one. Returns the
+        hotkey as stored.
+        """
+        before = self._snapshot()
+        self._validate_tag(tag_id)
+        cleaned = (hotkey or "").strip().upper()
+        if cleaned:
+            if len(cleaned) != 1 or not ("A" <= cleaned <= "Z" or "0" <= cleaned <= "9"):
+                raise ValueError("A hotkey is a single letter (A to Z) or digit (0 to 9)")
+            assigned = self.tag_hotkeys()
+            if cleaned in assigned and assigned[cleaned] != tag_id:
+                holder = assigned[cleaned]
+                names = {tag.id: tag.name for tag in self.list_tags()}
+                holder_name = UNTAGGED_NAME if holder is None else names[holder]
+                raise ValueError(f'{cleaned} is already the hotkey of "{holder_name}"')
+        stored = cleaned or None
+        if tag_id is None:
+            self.connection.execute(
+                """
+                INSERT INTO settings(name, value) VALUES (?, ?)
+                ON CONFLICT(name) DO UPDATE SET value = excluded.value
+                """,
+                (_UNTAGGED_HOTKEY_SETTING, stored),
+            )
+        else:
+            self.connection.execute("UPDATE tags SET hotkey = ? WHERE id = ?", (stored, tag_id))
+        self.connection.commit()
+        self._record_action(before)
+        return stored
 
     def create_tag(self, name: str) -> Tag:
         """Add a tag. Names are unique without regard to letter case."""

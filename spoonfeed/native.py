@@ -74,6 +74,16 @@ DATABASE_FILE_FILTER = "Spoonfeed databases (*.db);;All files (*)"
 # The widest a tag name is drawn on a task row before it is cut short, so a
 # long name cannot crowd out the task's own name.
 TAG_LABEL_MAXIMUM_WIDTH = 120
+# Keys the main window already acts on, which a tag hotkey therefore cannot
+# use, each with what it does (shown when the user tries to take one).
+RESERVED_HOTKEYS = {
+    "N": "opens a new task",
+    "M": "opens a new low-energy task",
+    "L": "shows low-energy tasks",
+    "H": "shows the other tasks",
+    "T": "opens the checked-off history",
+    "D": "offers a calming image after a check-off",
+}
 
 
 def local_timezone() -> tzinfo:
@@ -153,6 +163,10 @@ def use_viewport_width(scroll: QScrollArea, container: QWidget) -> None:
     """
     container.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
     scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+
+
+# Returned by a hotkey lookup that finds nothing, since None means untagged.
+_NO_TAG_HOTKEY = object()
 
 
 class TaskDialog(QDialog):
@@ -399,7 +413,8 @@ class TagsDialog(QDialog):
 
         layout = QVBoxLayout(self)
         explanation = QLabel(
-            "Checked tags are shown in the task list. A task that is due is shown whatever its tag."
+            "Checked tags are shown in the task list. A task that is due is shown whatever its tag. "
+            "Give a tag a hotkey to switch the task list to that tag alone with one key press."
         )
         explanation.setWordWrap(True)
         layout.addWidget(explanation)
@@ -408,10 +423,11 @@ class TagsDialog(QDialog):
         self.tag_list.setObjectName("tag-list")
         # "Untagged" is the tag of every task without another one, so it can
         # be filtered like the rest but is not a row that can be deleted.
-        self._add_item(UNTAGGED_NAME, None, shown_tag_ids is None or None in shown_tag_ids)
+        hotkeys = {tag_id: hotkey for hotkey, tag_id in store.tag_hotkeys().items()}
+        self._add_item(UNTAGGED_NAME, None, shown_tag_ids is None or None in shown_tag_ids, hotkeys.get(None))
         for tag in store.list_tags():
-            self._add_item(tag.name, tag.id, shown_tag_ids is None or tag.id in shown_tag_ids)
-        self.tag_list.currentItemChanged.connect(lambda _current, _previous: self._update_delete_button())
+            self._add_item(tag.name, tag.id, shown_tag_ids is None or tag.id in shown_tag_ids, tag.hotkey)
+        self.tag_list.currentItemChanged.connect(lambda _current, _previous: self._selection_changed())
         layout.addWidget(self.tag_list, 1)
 
         list_actions = QHBoxLayout()
@@ -423,6 +439,18 @@ class TagsDialog(QDialog):
         self.delete_button.clicked.connect(self.delete_selected_tag)
         list_actions.addWidget(self.delete_button)
         list_actions.addStretch()
+        # The hotkey of the highlighted tag. Typing a letter or digit assigns
+        # it at once; emptying the field removes it.
+        list_actions.addWidget(QLabel("Hotkey"))
+        self.hotkey_input = QLineEdit()
+        self.hotkey_input.setObjectName("tag-hotkey")
+        self.hotkey_input.setFixedWidth(44)
+        self.hotkey_input.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.hotkey_input.setToolTip(
+            "In the task list, pressing this key shows only the highlighted tag. Press it again to show all tags."
+        )
+        self.hotkey_input.textEdited.connect(self.set_selected_hotkey)
+        list_actions.addWidget(self.hotkey_input)
         layout.addLayout(list_actions)
 
         new_tag = QHBoxLayout()
@@ -442,19 +470,62 @@ class TagsDialog(QDialog):
         # button the dialog would otherwise treat as its default.
         for button in self.findChildren(QPushButton):
             button.setAutoDefault(False)
-        self._update_delete_button()
+        self._selection_changed()
 
-    def _add_item(self, name: str, tag_id: Optional[int], shown: bool) -> QListWidgetItem:
-        item = QListWidgetItem(name, self.tag_list)
-        item.setData(Qt.ItemDataRole.UserRole, tag_id)
+    # Item data: the tag's id (None for untagged), its name, and its hotkey.
+    # The name is kept apart from the shown text, which may include the hotkey.
+    TAG_ID_ROLE = Qt.ItemDataRole.UserRole
+    NAME_ROLE = Qt.ItemDataRole.UserRole + 1
+    HOTKEY_ROLE = Qt.ItemDataRole.UserRole + 2
+
+    def _add_item(
+        self, name: str, tag_id: Optional[int], shown: bool, hotkey: Optional[str] = None
+    ) -> QListWidgetItem:
+        item = QListWidgetItem(self.tag_list)
+        item.setData(self.TAG_ID_ROLE, tag_id)
+        item.setData(self.NAME_ROLE, name)
+        self._show_item_hotkey(item, hotkey)
         item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
         item.setCheckState(Qt.CheckState.Checked if shown else Qt.CheckState.Unchecked)
         return item
 
-    def _update_delete_button(self) -> None:
-        """Only a tag the user made can be deleted."""
+    def _show_item_hotkey(self, item: QListWidgetItem, hotkey: Optional[str]) -> None:
+        """Remember a tag's hotkey on its list item and show it after the name."""
+        item.setData(self.HOTKEY_ROLE, hotkey)
+        name = item.data(self.NAME_ROLE)
+        item.setText(f"{name}   [{hotkey}]" if hotkey else name)
+
+    def _selection_changed(self) -> None:
+        """Point the delete button and the hotkey field at the highlighted tag."""
         current = self.tag_list.currentItem()
-        self.delete_button.setEnabled(current is not None and current.data(Qt.ItemDataRole.UserRole) is not None)
+        # Only a tag the user made can be deleted; any tag can have a hotkey.
+        self.delete_button.setEnabled(current is not None and current.data(self.TAG_ID_ROLE) is not None)
+        self.hotkey_input.setEnabled(current is not None)
+        self.hotkey_input.setText((current.data(self.HOTKEY_ROLE) or "") if current is not None else "")
+
+    def set_selected_hotkey(self, text: str) -> None:
+        """Give the highlighted tag the typed hotkey, or remove it if empty."""
+        current = self.tag_list.currentItem()
+        if current is None:
+            return
+        previous = current.data(self.HOTKEY_ROLE) or ""
+        typed = text.strip().upper()
+        if len(typed) > 1 and previous:
+            # Typed next to the key already there: the new character is
+            # meant to replace it, wherever the cursor happened to be.
+            typed = typed.replace(previous, "", 1)
+        hotkey = typed[-1:]
+        try:
+            if hotkey in RESERVED_HOTKEYS:
+                raise ValueError(f"{hotkey} already {RESERVED_HOTKEYS[hotkey]}")
+            stored = self.store.set_tag_hotkey(current.data(self.TAG_ID_ROLE), hotkey)
+        except ValueError as error:
+            QMessageBox.warning(self, "Could not set hotkey", str(error))
+            # Put back what is actually assigned.
+            self.hotkey_input.setText(current.data(self.HOTKEY_ROLE) or "")
+            return
+        self._show_item_hotkey(current, stored)
+        self.hotkey_input.setText(stored or "")
 
     def add_tag(self) -> None:
         """Create the tag named in the text field; it starts out shown."""
@@ -474,7 +545,7 @@ class TagsDialog(QDialog):
         answer = QMessageBox.question(
             self,
             "Delete tag",
-            f'Delete the tag "{current.text()}"?\n\nTasks that have it become untagged.',
+            f'Delete the tag "{current.data(self.NAME_ROLE)}"?\n\nTasks that have it become untagged.',
         )
         if answer != QMessageBox.StandardButton.Yes:
             return
@@ -484,7 +555,7 @@ class TagsDialog(QDialog):
             QMessageBox.warning(self, "Could not delete tag", str(error))
             return
         self.tag_list.takeItem(self.tag_list.row(current))
-        self._update_delete_button()
+        self._selection_changed()
 
     def show_all(self) -> None:
         """Check every tag, which turns the filter off."""
@@ -880,6 +951,9 @@ class SpoonfeedWindow(QMainWindow):
         # None means show every tag; otherwise the set of tags to show, in
         # which None stands for untagged tasks.
         self.tag_filter: Optional[set[Optional[int]]] = None
+        # Hotkey character -> the tag it selects (None is untagged). Kept in
+        # step with the database by every refresh.
+        self.tag_hotkeys: dict[str, Optional[int]] = {}
         self.setMinimumSize(720, 360)
         self._build_layout()
         self._show_database_name()
@@ -1099,6 +1173,14 @@ class SpoonfeedWindow(QMainWindow):
             elif event.key() == Qt.Key.Key_N and self._can_open_new_task():
                 self.open_create()
                 return True
+            elif (
+                not has_command
+                and not modifiers & Qt.KeyboardModifier.AltModifier
+                and self._tag_for_key(event.key()) is not _NO_TAG_HOTKEY
+                and self._can_open_new_task()
+            ):
+                self.toggle_tag_filter(self._tag_for_key(event.key()))  # type: ignore[arg-type]
+                return True
         elif event.type() == QEvent.Type.KeyRelease and isinstance(event, QKeyEvent):
             if event.key() == Qt.Key.Key_Shift and self.shift_held:
                 self.shift_held = False
@@ -1220,6 +1302,26 @@ class SpoonfeedWindow(QMainWindow):
             if task.is_active
         }
 
+    def _tag_for_key(self, key: int) -> object:
+        """Return the tag a pressed key is the hotkey of, or ``_NO_TAG_HOTKEY``.
+
+        The marker is needed because ``None`` is a real answer: untagged.
+        Qt's codes for the letter and digit keys are their upper-case
+        character codes, which is how hotkeys are stored.
+        """
+        if not (Qt.Key.Key_0 <= key <= Qt.Key.Key_9 or Qt.Key.Key_A <= key <= Qt.Key.Key_Z):
+            return _NO_TAG_HOTKEY
+        return self.tag_hotkeys.get(chr(key), _NO_TAG_HOTKEY)
+
+    def toggle_tag_filter(self, tag_id: Optional[int]) -> None:
+        """Show only one tag, or every tag again if it is already the only one.
+
+        This is what a tag's hotkey does. It works like the L and H keys of
+        the energy filter: the second press undoes the first.
+        """
+        self.tag_filter = None if self.tag_filter == {tag_id} else {tag_id}
+        self.refresh()
+
     def _current_tags(self) -> list[Tag]:
         """Load the tags and bring the tag filter and its button up to date.
 
@@ -1233,8 +1335,17 @@ class SpoonfeedWindow(QMainWindow):
             self.tag_filter &= every_tag
             if self.tag_filter == every_tag:
                 self.tag_filter = None
+        self.tag_hotkeys = self.store.tag_hotkeys()
         if self.tag_filter is None:
             self.tags_button.setText("Tags: all…")
+        elif len(self.tag_filter) == 1:
+            # Name the one tag shown, which is what a tag hotkey leads to.
+            names = {tag.id: tag.name for tag in tags}
+            only = names.get(next(iter(self.tag_filter)), UNTAGGED_NAME)
+            shown_name = self.tags_button.fontMetrics().elidedText(
+                only, Qt.TextElideMode.ElideRight, TAG_LABEL_MAXIMUM_WIDTH
+            )
+            self.tags_button.setText(f"Tags: {shown_name}…")
         else:
             self.tags_button.setText(f"Tags: {len(self.tag_filter)} of {len(every_tag)}…")
         return tags
@@ -1510,6 +1621,10 @@ class SpoonfeedWindow(QMainWindow):
         self.refresh()
 
     def closeEvent(self, event: QEvent) -> None:  # noqa: N802 (Qt naming convention)
+        # Stop listening for shortcuts first: the filter is installed on the
+        # whole application and would otherwise keep acting on key presses
+        # for a window whose database is closed.
+        QApplication.instance().removeEventFilter(self)  # type: ignore[union-attr]
         self.store.close()
         super().closeEvent(event)
 

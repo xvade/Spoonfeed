@@ -520,7 +520,8 @@ class NativeWindowTests(unittest.TestCase):
             with choose({"Home", "Untagged"}):
                 window.open_tags()
             self.assertEqual(window.tag_filter, {work.id})
-            self.assertEqual(window.tags_button.text(), "Tags: 1 of 3…")
+            # A single tag is named; several are counted.
+            self.assertEqual(window.tags_button.text(), "Tags: Work…")
             self.assertEqual(titles(), ["Work task", "Home task that is due"])
 
             # The dialog reopens with the current choice, and Show all clears it.
@@ -539,6 +540,7 @@ class NativeWindowTests(unittest.TestCase):
             with choose({"Home"}):
                 window.open_tags()
             self.assertEqual(window.tag_filter, {None, work.id})
+            self.assertEqual(window.tags_button.text(), "Tags: 2 of 3…")
             self.assertEqual(titles(), ["Untagged task", "Work task", "Home task that is due"])
             window.store.delete_tag(home.id)
             window.refresh()
@@ -550,6 +552,134 @@ class NativeWindowTests(unittest.TestCase):
             window.tag_filter = {work.id}
             window.open_database(Path(directory) / "other.db")
             self.assertIsNone(window.tag_filter)
+
+    def test_tags_dialog_assigns_and_clears_hotkeys(self) -> None:
+        with TemporaryDirectory() as directory:
+            window = SpoonfeedWindow(Path(directory) / "tasks.db")
+            self.addCleanup(window.close)
+            work = window.store.create_tag("Work")
+            home = window.store.create_tag("Home")
+            dialog = TagsDialog(window, window.store)
+            # Shown as in the app, where the open dialog is what keeps the
+            # typed key from also acting as a shortcut of the main window.
+            dialog.show()
+            self.addCleanup(dialog.close)
+
+            def texts() -> list[str]:
+                return [dialog.tag_list.item(index).text() for index in range(dialog.tag_list.count())]
+
+            # Nothing is highlighted yet, so there is no tag to give a key to.
+            self.assertFalse(dialog.hotkey_input.isEnabled())
+            dialog.tag_list.setCurrentRow(2)  # Work
+            self.assertTrue(dialog.hotkey_input.isEnabled())
+            QTest.keyClicks(dialog.hotkey_input, "w")
+            self.assertEqual(dialog.hotkey_input.text(), "W")
+            self.assertEqual(texts(), ["Untagged", "Home", "Work   [W]"])
+            self.assertEqual(window.store.tag_hotkeys(), {"W": work.id})
+
+            # "Untagged" is a tag too and takes a hotkey the same way.
+            dialog.tag_list.setCurrentRow(0)
+            self.assertEqual(dialog.hotkey_input.text(), "")
+            QTest.keyClicks(dialog.hotkey_input, "0")
+            self.assertEqual(window.store.tag_hotkeys(), {"W": work.id, "0": None})
+
+            # A key the window already uses, and one another tag has, are
+            # refused with an explanation, and the field shows what holds.
+            dialog.tag_list.setCurrentRow(1)  # Home
+            for refused, reason in (("n", "opens a new task"), ("w", 'hotkey of "Work"'), ("0", "Untagged")):
+                with patch("spoonfeed.native.QMessageBox.warning") as warning:
+                    QTest.keyClicks(dialog.hotkey_input, refused)
+                warning.assert_called_once()
+                self.assertIn(reason, warning.call_args.args[2])
+                self.assertEqual(dialog.hotkey_input.text(), "")
+            self.assertIsNone(window.store.list_tags()[0].hotkey)
+            QTest.keyClicks(dialog.hotkey_input, "e")
+            self.assertEqual(window.store.tag_hotkeys(), {"W": work.id, "0": None, "E": home.id})
+            # Typing over an assigned key replaces it; there is no need to
+            # clear the field first.
+            QTest.keyClicks(dialog.hotkey_input, "r")
+            self.assertEqual(dialog.hotkey_input.text(), "R")
+            dialog.hotkey_input.setCursorPosition(0)
+            QTest.keyClicks(dialog.hotkey_input, "e")
+            self.assertEqual(dialog.hotkey_input.text(), "E")
+            self.assertEqual(window.store.tag_hotkeys(), {"W": work.id, "0": None, "E": home.id})
+
+            # Emptying the field removes the key; the dialog reopens showing
+            # what is stored.
+            dialog.tag_list.setCurrentRow(2)
+            self.assertEqual(dialog.hotkey_input.text(), "W")
+            QTest.keyClick(dialog.hotkey_input, Qt.Key.Key_Backspace)
+            self.assertEqual(texts(), ["Untagged   [0]", "Home   [E]", "Work"])
+            dialog.close()
+            reopened = TagsDialog(window, window.store)
+            self.assertEqual(
+                [reopened.tag_list.item(index).text() for index in range(reopened.tag_list.count())],
+                ["Untagged   [0]", "Home   [E]", "Work"],
+            )
+            # Deleting still names the tag without its hotkey.
+            reopened.tag_list.setCurrentRow(1)
+            with patch("spoonfeed.native.QMessageBox.question", return_value=QMessageBox.StandardButton.No) as question:
+                reopened.delete_selected_tag()
+            self.assertIn('"Home"', question.call_args.args[2])
+
+    def test_tag_hotkey_switches_to_that_tag_alone_and_back(self) -> None:
+        with TemporaryDirectory() as directory:
+            window = SpoonfeedWindow(Path(directory) / "tasks.db")
+            self.addCleanup(window.close)
+            now = utc_now()
+            work = window.store.create_tag("Work")
+            home = window.store.create_tag("Home")
+            window.store.set_tag_hotkey(work.id, "w")
+            window.store.set_tag_hotkey(home.id, "2")
+            window.store.set_tag_hotkey(None, "u")
+            window.store.create_task("Untagged task", created_at=now - timedelta(minutes=3))
+            window.store.create_task("Work task", created_at=now - timedelta(minutes=2), tag_id=work.id)
+            window.store.create_task("Home task", created_at=now - timedelta(minutes=1), tag_id=home.id)
+            window.refresh()
+
+            def titles() -> list[str]:
+                return [row.task.title for row in self._visible_rows(window)]
+
+            QTest.keyClick(window, Qt.Key.Key_W)
+            self.assertEqual(window.tag_filter, {work.id})
+            self.assertEqual(titles(), ["Work task"])
+            self.assertEqual(window.tags_button.text(), "Tags: Work…")
+
+            # Another tag's key switches straight to that tag.
+            QTest.keyClick(window, Qt.Key.Key_2)
+            self.assertEqual(titles(), ["Home task"])
+            QTest.keyClick(window, Qt.Key.Key_U)
+            self.assertEqual(titles(), ["Untagged task"])
+            self.assertEqual(window.tags_button.text(), "Tags: Untagged…")
+
+            # The same key again goes back to every tag, like L and H do.
+            QTest.keyClick(window, Qt.Key.Key_U)
+            self.assertIsNone(window.tag_filter)
+            self.assertEqual(len(titles()), 3)
+
+            # From a filter of several tags, a hotkey narrows to its one tag.
+            window.tag_filter = {work.id, home.id}
+            window.refresh()
+            QTest.keyClick(window, Qt.Key.Key_W)
+            self.assertEqual(window.tag_filter, {work.id})
+
+            # Not a hotkey: with Cmd/Ctrl held, an unassigned key, or while
+            # typing in a field.
+            QTest.keyClick(window, Qt.Key.Key_2, Qt.KeyboardModifier.ControlModifier)
+            QTest.keyClick(window, Qt.Key.Key_X)
+            with patch("spoonfeed.native.QApplication.focusWidget", return_value=window.as_of_input):
+                QTest.keyClick(window.as_of_input, Qt.Key.Key_2)
+            self.assertEqual(window.tag_filter, {work.id})
+
+            # A deleted tag's key stops working.
+            QTest.keyClick(window, Qt.Key.Key_W)
+            self.assertIsNone(window.tag_filter)
+            window.store.delete_tag(work.id)
+            window.refresh()
+            self.assertEqual(window.tag_hotkeys, {"2": home.id, "U": None})
+            QTest.keyClick(window, Qt.Key.Key_W)
+            self.assertIsNone(window.tag_filter)
+            self.assertEqual(len(titles()), 3)
 
     def test_long_tag_names_do_not_bring_back_sideways_scrolling(self) -> None:
         with TemporaryDirectory() as directory:

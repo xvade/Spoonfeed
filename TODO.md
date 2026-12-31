@@ -4,6 +4,27 @@
 
 Newest first at the top, then roughly in the order the features were added.
 
+- Added tag hotkeys, as xvade asked on 2026-12-31: each tag can be given a
+  key that switches the task list to a filter of that tag alone.
+  - Stored in the database, so they travel with it: column `tags.hotkey`
+    (added by in-place migration), and for "untagged", which has no row in
+    `tags`, the row `untagged_hotkey` in the new `settings` table.
+  - `TaskStore.set_tag_hotkey(tag_id, hotkey)` and `tag_hotkeys()`. A hotkey
+    is one of A-Z or 0-9, stored in upper case, and belongs to one tag at a
+    time. Both tables are in the undo snapshots, so assigning a hotkey is an
+    undo step like creating a tag is.
+  - Assigning: the **Hotkey** field in `TagsDialog` acts on the highlighted
+    tag as soon as a character is typed. `RESERVED_HOTKEYS` in `native.py`
+    lists the keys the main window already uses; the dialog refuses those.
+    Add to that list when the window gains a new single-key shortcut.
+  - Using: `SpoonfeedWindow.eventFilter` calls `toggle_tag_filter`. Pressing
+    the key of the only tag shown goes back to all tags, as L and H do for
+    the energy filter. Ignored while typing in a field, while a dialog is
+    open, and with Cmd/Ctrl/Alt held.
+  - The tags button names the tag when exactly one is shown ("Tags: Work…").
+  - `SpoonfeedWindow.closeEvent` now removes the window's application-wide
+    event filter. Without that, windows closed earlier in a test run kept
+    reacting to key presses with a closed database.
 - Added a tag history, as xvade asked on 2026-12-31: every change of a task's
   tag is recorded with its time, the tag before and the tag after.
   - Table `tag_changes`, one row per change, written in the same transaction
@@ -202,6 +223,12 @@ Known follow-ups found while reading the code, none of them started:
   occurrence's deletion but not of its completion. Ordinary tasks honour both.
 - [ ] **Show recently closed since** lists deleted repeating occurrences but
   not completed ones; those appear only in the **Checked off since** window.
+- [ ] When every tag in the tag filter disappears (the one tag being shown is
+  deleted, or its creation is undone), the filter is left empty rather than
+  dropped (`SpoonfeedWindow._current_tags`), so the list shows only due tasks
+  and the button reads "Tags: 0 of N…". Tag hotkeys make a one-tag filter
+  common, so this is easier to run into than before. Probably the filter
+  should go back to "all" in that case.
 
 ## How repeating occurrences are computed
 
