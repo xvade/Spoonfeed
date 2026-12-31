@@ -92,6 +92,15 @@ Requested by xvade on 2026-12-31, not started:
 - [ ] The task list never scrolls sideways. A task name that does not fit is
   cut short with "…".
 - [ ] Let the user choose the database file.
+- [ ] Add a tagging system. To start with:
+  - Tags can be created and deleted.
+  - Every task has exactly one tag; "untagged" is itself a tag. (This may
+    change later.)
+  - Each occurrence of a repeating task is tagged separately. The series has a
+    default tag that every occurrence starts with.
+  - The user can filter by a chosen set of tags, which hides every task whose
+    tag is not in the set. A due date overrides this hiding, as it does other
+    hiding.
 
 Known follow-ups found while reading the code, none of them started:
 
