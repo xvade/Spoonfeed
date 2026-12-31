@@ -1,17 +1,20 @@
 """Offscreen tests for Spoonfeed's native Qt window, dialogs and shortcuts."""
 
+from contextlib import contextmanager
 import os
-from datetime import timedelta
+from datetime import date, datetime, timedelta, timezone
+import time
 import sqlite3
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import Iterator
 import unittest
 
 # Must be selected before Qt creates its single QApplication instance.
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtWidgets import QApplication, QDialog, QLabel, QMessageBox, QPushButton, QToolButton, QWidget
-from PySide6.QtCore import QDateTime, QEvent, QMimeData, QModelIndex, QPoint, QPointF, QSettings, Qt, QUrl
+from PySide6.QtWidgets import QApplication, QDateTimeEdit, QDialog, QLabel, QMessageBox, QPushButton, QToolButton, QWidget
+from PySide6.QtCore import QDate, QDateTime, QEvent, QMimeData, QModelIndex, QPoint, QPointF, QSettings, Qt, QTime, QUrl
 from PySide6.QtGui import QColor, QDragEnterEvent, QDragMoveEvent, QDropEvent, QMouseEvent, QPalette, QPixmap
 from PySide6.QtTest import QTest
 from unittest.mock import patch
@@ -29,6 +32,7 @@ from spoonfeed.native import (
     TagsDialog,
     TaskDialog,
     TaskRow,
+    local_midnight,
     quiet_text_style,
     previous_local_midnight,
     run,
@@ -374,6 +378,71 @@ class NativeWindowTests(unittest.TestCase):
             self.assertEqual(len(lines), 2)
             self.assertTrue(lines[0].endswith("Untagged → Work (series default)"))
             self.assertTrue(lines[1].endswith("Work → Home"))
+
+    @staticmethod
+    @contextmanager
+    def _local_time_zone(name: str) -> Iterator[None]:
+        """Make ``name`` the computer's time zone for the length of a test."""
+        previous = os.environ.get("TZ")
+        os.environ["TZ"] = name
+        time.tzset()
+        try:
+            yield
+        finally:
+            if previous is None:
+                del os.environ["TZ"]
+            else:
+                os.environ["TZ"] = previous
+            time.tzset()
+
+    @unittest.skipUnless(hasattr(time, "tzset"), "needs a way to change the time zone")
+    def test_times_picked_across_a_daylight_saving_change_are_stored_exactly(self) -> None:
+        utc = timezone.utc
+        # Los Angeles is 8 hours behind UTC in winter and 7 in summer.
+        # Whatever today's date is, one of the two dates below is on the
+        # other side of a clock change from it.
+        with self._local_time_zone("America/Los_Angeles"):
+            editor = QDateTimeEdit()
+            for day, expected in (
+                (QDate(2027, 1, 15), datetime(2027, 1, 15, 17, 0, tzinfo=utc)),
+                (QDate(2027, 7, 15), datetime(2027, 7, 15, 16, 0, tzinfo=utc)),
+            ):
+                with self.subTest(day=day.toString("yyyy-MM-dd")):
+                    editor.setDateTime(QDateTime(day, QTime(9, 0)))
+                    stored = TaskDialog._utc_value(editor)
+                    self.assertEqual(stored, expected)
+                    # Shown again, in the form and on a row, it is still 09:00.
+                    again = QDateTime.fromSecsSinceEpoch(int(stored.timestamp()))
+                    self.assertEqual(again.toString("yyyy-MM-dd HH:mm"), day.toString("yyyy-MM-dd") + " 09:00")
+                    self.assertEqual(stored.astimezone().strftime("%H:%M"), "09:00")
+
+            # The whole form: defer and due dates in the other season.
+            with TemporaryDirectory() as directory:
+                window = SpoonfeedWindow(Path(directory) / "tasks.db")
+                self.addCleanup(window.close)
+                dialog = TaskDialog(window)
+                dialog.title_input.setText("Across the clock change")
+                dialog.due_checkbox.setChecked(True)
+                for season, defer_utc, due_utc in ((1, 17, 20), (7, 16, 19)):
+                    dialog.defer_input.setDateTime(QDateTime(QDate(2027, season, 15), QTime(9, 0)))
+                    dialog.due_input.setDateTime(QDateTime(QDate(2027, season, 15), QTime(12, 0)))
+                    values = dialog.values()
+                    self.assertEqual(values[2], datetime(2027, season, 15, defer_utc, 0, tzinfo=utc))
+                    self.assertEqual(values[7], datetime(2027, season, 15, due_utc, 0, tzinfo=utc))
+
+    @unittest.skipUnless(hasattr(time, "tzset"), "needs a way to change the time zone")
+    def test_local_midnight_follows_the_time_zone_rules_of_that_day(self) -> None:
+        utc = timezone.utc
+        with self._local_time_zone("America/Los_Angeles"):
+            # Clocks go forward on 2027-03-14 and back on 2027-11-07, both at
+            # 02:00, so the midnight starting each of those days still has
+            # the old offset and the next midnight has the new one.
+            self.assertEqual(local_midnight(date(2027, 3, 14)), datetime(2027, 3, 14, 8, 0, tzinfo=utc))
+            self.assertEqual(local_midnight(date(2027, 3, 15)), datetime(2027, 3, 15, 7, 0, tzinfo=utc))
+            self.assertEqual(local_midnight(date(2027, 11, 7)), datetime(2027, 11, 7, 7, 0, tzinfo=utc))
+            self.assertEqual(local_midnight(date(2027, 11, 8)), datetime(2027, 11, 8, 8, 0, tzinfo=utc))
+        with self._local_time_zone("UTC"):
+            self.assertEqual(local_midnight(date(2027, 3, 14)), datetime(2027, 3, 14, tzinfo=utc))
 
     def test_task_form_offers_tags_and_saves_the_choice(self) -> None:
         with TemporaryDirectory() as directory:
