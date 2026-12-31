@@ -24,6 +24,7 @@ from spoonfeed.native import (
     CompletedHistoryWindow,
     ElidedLabel,
     SpoonfeedWindow,
+    TagHistoryDialog,
     TagsDialog,
     TaskDialog,
     TaskRow,
@@ -253,15 +254,18 @@ class NativeWindowTests(unittest.TestCase):
             tag_button = self._visible_rows(window)[0].findChild(QToolButton, "task-tag")
             self.assertEqual(tag_button.text(), "Untagged")
             actions = tag_button.menu().actions()
-            self.assertEqual([action.text() for action in actions], ["Untagged", "Home", "Work"])
-            self.assertEqual([action.isChecked() for action in actions], [True, False, False])
+            # The tags to choose from, a separator, and the history entry.
+            self.assertEqual(
+                [action.text() for action in actions], ["Untagged", "Home", "Work", "", "Tag history…"]
+            )
+            self.assertEqual([action.isChecked() for action in actions[:3]], [True, False, False])
 
             actions[2].trigger()
 
             self.assertEqual(window.store.get_task(task.id).tag_id, work.id)
             tag_button = self._visible_rows(window)[0].findChild(QToolButton, "task-tag")
             self.assertEqual(tag_button.text(), "Work")
-            self.assertEqual([action.isChecked() for action in tag_button.menu().actions()], [False, False, True])
+            self.assertEqual([action.isChecked() for action in tag_button.menu().actions()[:3]], [False, False, True])
 
     def test_row_tag_menu_tags_one_repeating_occurrence(self) -> None:
         with TemporaryDirectory() as directory:
@@ -299,6 +303,75 @@ class NativeWindowTests(unittest.TestCase):
             with patch("spoonfeed.native.TaskDialog", side_effect=capture_dialog):
                 window.open_edit(rows[1].task)
             self.assertEqual(captured[0]["selected_tag_id"], work.id)
+
+    def test_tag_history_is_shown_from_the_row_tag_menu(self) -> None:
+        with TemporaryDirectory() as directory:
+            window = SpoonfeedWindow(Path(directory) / "tasks.db")
+            self.addCleanup(window.close)
+            first_change = utc_now().replace(microsecond=0) - timedelta(hours=2)
+            work = window.store.create_tag("Work")
+            home = window.store.create_tag("Home")
+            task = window.store.create_task("Tagged twice")
+            window.store.set_tag(task.id, work.id, at=first_change)
+            window.store.set_tag(task.id, home.id, at=first_change + timedelta(hours=1))
+            window.store.delete_tag(home.id, at=first_change + timedelta(hours=2))
+            window.refresh()
+            shown: list[TagHistoryDialog] = []
+
+            def capture(*arguments: object) -> TagHistoryDialog:
+                dialog = TagHistoryDialog(*arguments)  # type: ignore[arg-type]
+                dialog.exec = lambda: QDialog.DialogCode.Accepted  # type: ignore[method-assign]
+                shown.append(dialog)
+                return dialog
+
+            menu = self._visible_rows(window)[0].findChild(QToolButton, "task-tag").menu()
+            history_action = next(action for action in menu.actions() if action.text() == "Tag history…")
+            with patch("spoonfeed.native.TagHistoryDialog", side_effect=capture):
+                history_action.trigger()
+
+            def stamp(moment: object) -> str:
+                return moment.astimezone().strftime("%Y-%m-%d %H:%M")  # type: ignore[attr-defined]
+
+            lines = [shown[0].change_list.item(index).text() for index in range(shown[0].change_list.count())]
+            self.assertEqual(
+                lines,
+                [
+                    f"{stamp(first_change)} · Untagged → Work",
+                    f"{stamp(first_change + timedelta(hours=1))} · Work → Home",
+                    f"{stamp(first_change + timedelta(hours=2))} · Home → Untagged (the tag was deleted)",
+                ],
+            )
+            self.assertIn("Current tag: Untagged", [label.text() for label in shown[0].findChildren(QLabel)])
+
+            # A task whose tag never changed says so instead of showing nothing.
+            untouched = window.store.create_task("Never retagged")
+            empty = TagHistoryDialog(window, untouched, "Untagged", window.store.tag_history(untouched.id))
+            self.assertEqual(empty.change_list.count(), 1)
+            self.assertIn("has not changed", empty.change_list.item(0).text())
+
+    def test_tag_history_of_an_occurrence_marks_inherited_changes(self) -> None:
+        with TemporaryDirectory() as directory:
+            window = SpoonfeedWindow(Path(directory) / "tasks.db")
+            self.addCleanup(window.close)
+            now = utc_now().replace(microsecond=0)
+            start = now - timedelta(hours=3, minutes=5)
+            work = window.store.create_tag("Work")
+            home = window.store.create_tag("Home")
+            series = window.store.create_task(
+                "Recurring", repeat_interval_seconds=3_600, repeat_start_at=start, created_at=start,
+            )
+            window.store.set_tag(series.id, work.id, at=now - timedelta(hours=2))
+            window.store.set_tag(series.id, home.id, occurrence_at=start, at=now - timedelta(hours=1))
+            window.refresh()
+            occurrence = self._visible_rows(window)[0].task
+
+            dialog = TagHistoryDialog(
+                window, occurrence, "Home", window.store.tag_history(series.id, occurrence_at=occurrence.occurrence_at)
+            )
+            lines = [dialog.change_list.item(index).text() for index in range(dialog.change_list.count())]
+            self.assertEqual(len(lines), 2)
+            self.assertTrue(lines[0].endswith("Untagged → Work (series default)"))
+            self.assertTrue(lines[1].endswith("Work → Home"))
 
     def test_task_form_offers_tags_and_saves_the_choice(self) -> None:
         with TemporaryDirectory() as directory:

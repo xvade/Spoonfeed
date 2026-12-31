@@ -28,8 +28,14 @@ _SNAPSHOT_TABLES = (
     ("deleted_occurrences", "task_id, occurrence_at"),
     ("deferred_occurrences", "task_id, occurrence_at"),
     ("occurrence_tags", "task_id, occurrence_at"),
+    ("tag_changes", "id"),
     ("daily_task_stars", "task_id, occurrence_at"),
 )
+
+# The ``cause`` of a tag change: the user gave the task another tag, or the
+# tag it had was deleted from under it.
+TAG_ASSIGNED = "assigned"
+TAG_DELETED = "tag_deleted"
 
 
 class Keep:
@@ -67,6 +73,29 @@ class Tag:
 
     id: int
     name: str
+
+
+@dataclass(frozen=True)
+class TagChange:
+    """One entry in a task's tag history: its tag went from one tag to another.
+
+    Tags are recorded by name as well as by id, because a tag can be deleted
+    later and its history should still say what it was called. A name of
+    ``None`` is "untagged". An id is ``None`` for untagged and for a tag that
+    no longer exists.
+    """
+
+    task_id: int
+    # Set when the change was to one occurrence of a repeating series. On a
+    # series, ``None`` means its default tag changed.
+    occurrence_at: Optional[datetime]
+    changed_at: datetime
+    from_tag_id: Optional[int]
+    from_tag_name: Optional[str]
+    to_tag_id: Optional[int]
+    to_tag_name: Optional[str]
+    # ``TAG_ASSIGNED`` or ``TAG_DELETED``.
+    cause: str
 
 
 @dataclass(frozen=True)
@@ -310,6 +339,25 @@ class TaskStore:
             )
             """
         )
+        # One row per change of a task's tag, never updated afterwards except
+        # to clear the id of a tag that is deleted. ``occurrence_at`` is ''
+        # for a task or a series' default and an occurrence key otherwise,
+        # as in ``daily_task_stars``. A NULL name means untagged.
+        self.connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS tag_changes (
+                id INTEGER PRIMARY KEY,
+                task_id INTEGER NOT NULL REFERENCES tasks(id),
+                occurrence_at TEXT NOT NULL DEFAULT '',
+                changed_at TEXT NOT NULL,
+                from_tag_id INTEGER REFERENCES tags(id),
+                from_tag_name TEXT,
+                to_tag_id INTEGER REFERENCES tags(id),
+                to_tag_name TEXT,
+                cause TEXT NOT NULL CHECK(cause IN ('assigned', 'tag_deleted'))
+            )
+            """
+        )
         self.connection.execute(
             """
             CREATE TABLE IF NOT EXISTS daily_task_stars (
@@ -348,6 +396,9 @@ class TaskStore:
         self.connection.execute("CREATE INDEX IF NOT EXISTS tasks_predecessor_index ON tasks(predecessor_id)")
         self.connection.execute("CREATE INDEX IF NOT EXISTS tasks_tag_index ON tasks(tag_id)")
         self.connection.execute("CREATE INDEX IF NOT EXISTS occurrence_tags_tag_index ON occurrence_tags(tag_id)")
+        self.connection.execute(
+            "CREATE INDEX IF NOT EXISTS tag_changes_task_index ON tag_changes(task_id, occurrence_at, changed_at)"
+        )
         self.connection.commit()
 
     def create_task(
@@ -711,6 +762,8 @@ class TaskStore:
                 task_id,
             ),
         )
+        if result.rowcount == 1 and new_tag_id != current.tag_id:
+            self._record_tag_change(task_id, None, current.tag_id, new_tag_id, utc_now())
         self.connection.commit()
         if result.rowcount != 1:
             raise ValueError("Only active tasks can be edited")
@@ -740,46 +793,159 @@ class TaskStore:
         self._record_action(before)
         return Tag(id=cursor.lastrowid, name=cleaned_name)  # type: ignore[arg-type]
 
-    def delete_tag(self, tag_id: int) -> None:
+    def delete_tag(self, tag_id: int, at: Optional[datetime] = None) -> None:
         """Remove a tag; everything that carried it becomes untagged.
 
         That covers open and closed tasks, series defaults and individually
         tagged occurrences alike, so no row is left pointing at a tag that
-        no longer exists. Undo brings the tag and its uses back.
+        no longer exists. Each of them gets a tag-history entry saying its
+        tag was deleted. Undo brings the tag and its uses back.
         """
         before = self._snapshot()
         self._validate_tag(tag_id)
+        deleted_at = to_storage(at or utc_now())
+        tag_name = self.connection.execute("SELECT name FROM tags WHERE id = ?", (tag_id,)).fetchone()["name"]
+        # The new entries, like the old ones below, keep the tag's name but
+        # not its id: SQLite may hand the id to a tag created later.
+        self.connection.execute(
+            """
+            INSERT INTO tag_changes(task_id, occurrence_at, changed_at, from_tag_name, cause)
+            SELECT id, '', ?, ?, ? FROM tasks WHERE tag_id = ?
+            UNION ALL
+            SELECT task_id, occurrence_at, ?, ?, ? FROM occurrence_tags WHERE tag_id = ?
+            """,
+            (deleted_at, tag_name, TAG_DELETED, tag_id, deleted_at, tag_name, TAG_DELETED, tag_id),
+        )
+        self.connection.execute("UPDATE tag_changes SET from_tag_id = NULL WHERE from_tag_id = ?", (tag_id,))
+        self.connection.execute("UPDATE tag_changes SET to_tag_id = NULL WHERE to_tag_id = ?", (tag_id,))
         self.connection.execute("UPDATE tasks SET tag_id = NULL WHERE tag_id = ?", (tag_id,))
         self.connection.execute("UPDATE occurrence_tags SET tag_id = NULL WHERE tag_id = ?", (tag_id,))
         self.connection.execute("DELETE FROM tags WHERE id = ?", (tag_id,))
         self.connection.commit()
         self._record_action(before)
 
-    def set_tag(self, task_id: int, tag_id: Optional[int], *, occurrence_at: Optional[datetime] = None) -> None:
+    def set_tag(
+        self,
+        task_id: int,
+        tag_id: Optional[int],
+        *,
+        occurrence_at: Optional[datetime] = None,
+        at: Optional[datetime] = None,
+    ) -> None:
         """Give a task its one tag (``None`` for untagged).
 
         With ``occurrence_at``, only that occurrence of a repeating series is
         tagged, and it stops following the series' default. Without it, a
-        series' default tag is what changes.
+        series' default tag is what changes. A change is added to the tag
+        history with the time ``at`` (now, unless given); choosing the tag
+        the task already has changes nothing and records nothing.
         """
         before = self._snapshot()
         task = self.get_task(task_id)
         if not task.is_active:
             raise ValueError("Only active tasks can be tagged")
         self._validate_tag(tag_id)
+        changed_at = at or utc_now()
         if task.is_repeating and occurrence_at is not None:
-            self.connection.execute(
-                """
-                INSERT INTO occurrence_tags(task_id, occurrence_at, tag_id)
-                VALUES (?, ?, ?)
-                ON CONFLICT(task_id, occurrence_at) DO UPDATE SET tag_id = excluded.tag_id
-                """,
-                (task_id, to_storage(occurrence_at), tag_id),
-            )
+            occurrence_key = to_storage(occurrence_at)
+            own = self.connection.execute(
+                "SELECT tag_id FROM occurrence_tags WHERE task_id = ? AND occurrence_at = ?",
+                (task_id, occurrence_key),
+            ).fetchone()
+            # Until it has a tag of its own, an occurrence has the series' default.
+            previous_tag_id = own["tag_id"] if own is not None else task.tag_id
+            if tag_id != previous_tag_id:
+                # Only a real change gives the occurrence a tag of its own.
+                # Picking the tag it already shows leaves it following the
+                # default, so every stored occurrence tag has a history entry
+                # from the moment it was made.
+                self.connection.execute(
+                    """
+                    INSERT INTO occurrence_tags(task_id, occurrence_at, tag_id)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(task_id, occurrence_at) DO UPDATE SET tag_id = excluded.tag_id
+                    """,
+                    (task_id, occurrence_key, tag_id),
+                )
+                self._record_tag_change(task_id, occurrence_at, previous_tag_id, tag_id, changed_at)
         else:
             self.connection.execute("UPDATE tasks SET tag_id = ? WHERE id = ?", (tag_id, task_id))
+            if tag_id != task.tag_id:
+                self._record_tag_change(task_id, None, task.tag_id, tag_id, changed_at)
         self.connection.commit()
         self._record_action(before)
+
+    def tag_history(self, task_id: int, *, occurrence_at: Optional[datetime] = None) -> list[TagChange]:
+        """Return every recorded change of a task's tag, oldest first.
+
+        For one occurrence of a repeating series (``occurrence_at`` given),
+        this is the history of the tag that occurrence actually had: changes
+        of the series' default up to the moment the occurrence was first
+        tagged on its own, and the occurrence's own changes from then on.
+
+        Only changes are recorded. A task's first tag is the "from" of its
+        oldest entry, or its current tag when there is no entry.
+        """
+        rows = self.connection.execute(
+            "SELECT * FROM tag_changes WHERE task_id = ? AND occurrence_at = '' ORDER BY changed_at, id",
+            (task_id,),
+        ).fetchall()
+        if occurrence_at is not None:
+            own_rows = self.connection.execute(
+                "SELECT * FROM tag_changes WHERE task_id = ? AND occurrence_at = ? ORDER BY changed_at, id",
+                (task_id, to_storage(occurrence_at)),
+            ).fetchall()
+            if own_rows:
+                # Timestamps are UTC ISO text, so comparing them as text
+                # compares them in time.
+                first_own = own_rows[0]["changed_at"]
+                rows = [row for row in rows if row["changed_at"] < first_own] + own_rows
+        return [
+            TagChange(
+                task_id=row["task_id"],
+                occurrence_at=from_storage(row["occurrence_at"] or None),
+                changed_at=datetime.fromisoformat(row["changed_at"]),
+                from_tag_id=row["from_tag_id"],
+                from_tag_name=row["from_tag_name"],
+                to_tag_id=row["to_tag_id"],
+                to_tag_name=row["to_tag_name"],
+                cause=row["cause"],
+            )
+            for row in rows
+        ]
+
+    def _record_tag_change(
+        self,
+        task_id: int,
+        occurrence_at: Optional[datetime],
+        from_tag_id: Optional[int],
+        to_tag_id: Optional[int],
+        changed_at: datetime,
+    ) -> None:
+        """Add a tag-history entry for a tag the user assigned.
+
+        The caller commits, so the entry and the change it describes are
+        saved together.
+        """
+        names = {row["id"]: row["name"] for row in self.connection.execute("SELECT id, name FROM tags")}
+        self.connection.execute(
+            """
+            INSERT INTO tag_changes(
+                task_id, occurrence_at, changed_at, from_tag_id, from_tag_name, to_tag_id, to_tag_name, cause
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                task_id,
+                to_storage(occurrence_at) if occurrence_at is not None else "",
+                to_storage(changed_at),
+                from_tag_id,
+                names.get(from_tag_id),
+                to_tag_id,
+                names.get(to_tag_id),
+                TAG_ASSIGNED,
+            ),
+        )
 
     def _validate_tag(self, tag_id: Optional[int]) -> None:
         """Reject a tag id that does not exist; ``None`` (untagged) always does."""
