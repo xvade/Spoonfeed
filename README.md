@@ -87,8 +87,11 @@ which counts as a tag of its own.
   only.
 - In the tag list, untick the tags you do not want to see. The button then
   reads, for example, "Tags: 2 of 5". **Show all** ticks everything again.
+- A task hidden by the filter takes its subtasks with it, at every level and
+  whatever their own tags.
 - A due date outranks the filter: an open task whose due date has arrived is
-  shown whatever its tag.
+  shown whatever its tag, and whatever its parent's tag. If its parent is
+  hidden, it is listed as a top-level task until the parent is shown again.
 - A tag can have a hotkey. In the tag list, select a tag (**Untagged**
   included) and type a letter or digit in the **Hotkey** field; empty the
   field to remove it. In the task list, pressing that key shows only that tag,
