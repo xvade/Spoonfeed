@@ -7,14 +7,16 @@ implemented without coupling them to Qt widgets.
 
 from __future__ import annotations
 
+import argparse
 from datetime import datetime, timedelta, timezone, tzinfo
 import math
 from pathlib import Path
 import random
+import sqlite3
 import sys
 from typing import Callable, Optional
 
-from PySide6.QtCore import QDateTime, QEvent, QObject, QSize, Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import QDateTime, QEvent, QObject, QSettings, QSize, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QColor, QCloseEvent, QKeyEvent, QMouseEvent, QPainter, QPaintEvent, QPalette, QPixmap
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtWidgets import (
@@ -25,11 +27,13 @@ from PySide6.QtWidgets import (
     QDateTimeEdit,
     QDialog,
     QDialogButtonBox,
+    QFileDialog,
     QFrame,
     QHBoxLayout,
     QLabel,
     QLineEdit,
     QMainWindow,
+    QMenu,
     QMessageBox,
     QPushButton,
     QScrollArea,
@@ -41,13 +45,19 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .store import Task, TaskStore, utc_now
+from .store import Task, TaskStore, check_database_file, utc_now
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 CHECK_OFF_SOUND_PATH = PROJECT_ROOT / "hero.m4a"
 CALMING_IMAGE_DIRECTORY = PROJECT_ROOT / ".images"
 SUPPORTED_IMAGE_SUFFIXES = {".bmp", ".gif", ".jpeg", ".jpg", ".png", ".webp"}
+# Used until the user picks a database. It is relative to the directory the
+# app is started from, as it has always been.
+DEFAULT_DATABASE_PATH = Path("spoonfeed.db")
+# The settings key under which the picked database is remembered.
+DATABASE_SETTING = "database/path"
+DATABASE_FILE_FILTER = "Spoonfeed databases (*.db);;All files (*)"
 
 
 def local_timezone() -> tzinfo:
@@ -605,9 +615,19 @@ class CalmingImageWindow(QWidget):
 class SpoonfeedWindow(QMainWindow):
     """Main native window showing active, non-deferred tasks oldest first."""
 
-    def __init__(self, database_path: str | Path = "spoonfeed.db") -> None:
+    def __init__(
+        self, database_path: str | Path = DEFAULT_DATABASE_PATH, settings: Optional[QSettings] = None
+    ) -> None:
+        """Open ``database_path``.
+
+        ``settings`` is where a database picked in the window is remembered
+        for the next launch. Without it (as in the tests) a pick lasts only
+        as long as the window.
+        """
         super().__init__()
-        self.store = TaskStore(database_path)
+        self.database_path = Path(database_path)
+        self.settings = settings
+        self.store = TaskStore(self.database_path)
         self.shift_held = False
         self.last_check_off_at: Optional[datetime] = None
         self.image_prompt_used = False
@@ -619,9 +639,9 @@ class SpoonfeedWindow(QMainWindow):
         self.viewing_now = True
         # None means show all tasks; booleans select one energy category.
         self.energy_filter: Optional[bool] = None
-        self.setWindowTitle("Spoonfeed")
         self.setMinimumSize(720, 360)
         self._build_layout()
+        self._show_database_name()
         QApplication.instance().installEventFilter(self)  # type: ignore[union-attr]
         self.refresh_timer = QTimer(self)
         # Refresh exactly when the next deferred task becomes eligible rather
@@ -652,6 +672,16 @@ class SpoonfeedWindow(QMainWindow):
         history = QPushButton("Checked off since (T)")
         history.clicked.connect(self.open_completed_history)
         header.addWidget(history)
+        # Opening and creating are separate entries because a single "save"
+        # panel would ask whether to replace an existing database, which is
+        # never what opening one means.
+        self.database_button = QPushButton("Database")
+        self.database_button.setObjectName("database-button")
+        database_menu = QMenu(self.database_button)
+        database_menu.addAction("Open database…", self.choose_existing_database)
+        database_menu.addAction("New database…", self.choose_new_database)
+        self.database_button.setMenu(database_menu)
+        header.addWidget(self.database_button)
         layout.addLayout(header)
         layout.addWidget(QLabel("Double-click a task to edit. Hold Shift for Delete, Won't do, and Add successor actions."))
 
@@ -709,6 +739,67 @@ class SpoonfeedWindow(QMainWindow):
         use_viewport_width(scroll, self.task_container)
         self.task_scroll = scroll
         layout.addWidget(scroll, 1)
+
+    def _show_database_name(self) -> None:
+        """Say which database is open: its name in the title, its path on hover."""
+        self.setWindowTitle(f"Spoonfeed — {self.database_path.name}")
+        self.database_button.setToolTip(f"Open or create a database. Now open: {self.database_path.resolve()}")
+
+    def choose_existing_database(self) -> None:
+        """Let the user pick an existing database file and switch to it."""
+        chosen, _filter = QFileDialog.getOpenFileName(
+            self, "Open database", str(self.database_path.resolve().parent), DATABASE_FILE_FILTER
+        )
+        if chosen:
+            self.open_database(chosen)
+
+    def choose_new_database(self) -> None:
+        """Let the user name a new, empty database and switch to it."""
+        chosen, _filter = QFileDialog.getSaveFileName(
+            self, "New database", str(self.database_path.resolve().parent / "tasks.db"), DATABASE_FILE_FILTER
+        )
+        if not chosen:
+            return
+        if Path(chosen).exists():
+            # The file panel may already have asked about replacing the file.
+            # Spoonfeed never erases a file to make room for a database.
+            QMessageBox.warning(
+                self,
+                "Could not create database",
+                f"{chosen} already exists and was left untouched.\n\n"
+                "Use Open database to open it, or choose a new name.",
+            )
+            return
+        self.open_database(chosen)
+
+    def open_database(self, database_path: str | Path) -> bool:
+        """Switch the window to another database file, creating it if new.
+
+        The current database stays open, and nothing changes, unless the
+        other one opens successfully. Returns whether the switch happened.
+        Undo history belongs to a store, so it starts empty after a switch.
+        """
+        path = Path(database_path).resolve()
+        try:
+            check_database_file(path)
+            store = TaskStore(path)
+        except (ValueError, sqlite3.Error) as error:
+            QMessageBox.warning(self, "Could not open database", str(error))
+            return False
+        if self.completed_history_window is not None:
+            # It lists the old database's tasks and holds on to its store.
+            self.completed_history_window.close()
+        self.store.close()
+        self.store = store
+        self.database_path = path
+        # A check-off in the previous database earns no image offer here.
+        self.last_check_off_at = None
+        self.image_prompt_used = False
+        if self.settings is not None:
+            self.settings.setValue(DATABASE_SETTING, str(path))
+        self._show_database_name()
+        self.refresh()
+        return True
 
     def _setup_check_off_sound(self) -> None:
         """Prepare the optional check-off audio once for low-latency playback."""
@@ -1101,10 +1192,70 @@ class SpoonfeedWindow(QMainWindow):
         super().closeEvent(event)
 
 
-def run(database_path: str | Path = "spoonfeed.db") -> int:
-    """Start Spoonfeed's native event loop and return its exit status."""
-    application = QApplication(sys.argv)
+def startup_database(argument: Optional[str], settings: Optional[QSettings]) -> tuple[Path, Optional[str]]:
+    """Decide which database a launch opens.
+
+    A path given on the command line wins for that launch and is not
+    remembered. Otherwise the database last picked in the window is used, and
+    before any pick, ``spoonfeed.db`` in the current directory.
+
+    Returns the path and, when the remembered database cannot be used, a
+    message telling the user why the default was opened instead.
+    """
+    if argument:
+        return Path(argument), None
+    remembered = settings.value(DATABASE_SETTING) if settings is not None else None
+    if not remembered:
+        return DEFAULT_DATABASE_PATH, None
+    remembered_path = Path(str(remembered))
+    # A missing file is reported rather than recreated: an empty list in place
+    # of one's tasks would look like data loss.
+    problem = None if remembered_path.is_file() else f"{remembered_path} was not found."
+    if problem is None:
+        try:
+            check_database_file(remembered_path)
+        except ValueError as error:
+            problem = str(error)
+    if problem is None:
+        return remembered_path, None
+    notice = (
+        f"The database used last time could not be opened.\n\n{problem}\n\n"
+        f"Opening {DEFAULT_DATABASE_PATH} instead. Use the Database button to choose another."
+    )
+    return DEFAULT_DATABASE_PATH, notice
+
+
+def run(arguments: Optional[list[str]] = None, settings: Optional[QSettings] = None) -> int:
+    """Start Spoonfeed's native event loop and return its exit status.
+
+    ``arguments`` is the command line, program name first; it defaults to the
+    process's own. Its one optional argument is the database to open for this
+    launch. ``settings`` defaults to the user's stored Spoonfeed settings.
+    Both exist so that tests can start the app without touching either.
+    """
+    application = QApplication.instance() or QApplication(sys.argv)
+    # QSettings files the remembered database under these names.
+    application.setOrganizationName("Spoonfeed")
     application.setApplicationName("Spoonfeed")
-    window = SpoonfeedWindow(database_path)
+    parser = argparse.ArgumentParser(prog="app.py", description="Spoonfeed task manager")
+    parser.add_argument(
+        "database",
+        nargs="?",
+        help="database file to open for this launch (default: the one chosen last time, else spoonfeed.db)",
+    )
+    # Qt has already removed the options it understands from its own list.
+    command_line = application.arguments() if arguments is None else arguments
+    options = parser.parse_args(command_line[1:])
+    if settings is None:
+        settings = QSettings()
+    database_path, notice = startup_database(options.database, settings)
+    try:
+        check_database_file(database_path)
+        window = SpoonfeedWindow(database_path, settings)
+    except (ValueError, sqlite3.Error) as error:
+        QMessageBox.critical(None, "Could not open database", str(error))
+        return 2
     window.show()
+    if notice is not None:
+        QMessageBox.warning(window, "Could not open the last database", notice)
     return application.exec()

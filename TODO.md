@@ -4,6 +4,22 @@
 
 Newest first at the top, then roughly in the order the features were added.
 
+- The user can choose the database file, as xvade asked on 2026-12-31.
+  - The header's **Database** button has **Open database…** and **New
+    database…**. Both end in `SpoonfeedWindow.open_database`, which swaps the
+    window's `TaskStore` only after the new file has opened.
+  - The choice is remembered with `QSettings` (key `database/path`, an absolute
+    path). `startup_database` picks the file for a launch: command-line
+    argument, else the remembered file, else `spoonfeed.db` in the working
+    directory. A command-line path is not remembered.
+  - `check_database_file` in `spoonfeed/store.py` runs before any file the
+    user names is opened, because opening creates tables and adds columns. It
+    reads only, and refuses files that are neither empty nor Spoonfeed's.
+  - `SpoonfeedWindow` takes the settings object as an argument and `run` takes
+    the command line, so tests use a temporary settings file and never the
+    user's own.
+  - Not done: a way to forget the remembered database other than opening
+    another one, and a list of recently used databases.
 - Replaced the row's defer button (**+1 hour** / **Next midnight**) with
   **Already done** / **Won't do**, as xvade asked on 2026-12-31. This departs
   from `PROMPT.md`, which asks for the defer buttons; a task is now postponed
@@ -114,10 +130,9 @@ Every feature from `PROMPT.md` is implemented. Keep future work focused on UX
 polish, migrations, and expanded test scenarios rather than changing the
 established task rules.
 
-Requested by xvade on 2026-12-31, not started (the row-button and layout
-requests from the same day are done; see the top of this file):
+Requested by xvade on 2026-12-31, not started (the row-button, layout and
+database requests from the same day are done; see the top of this file):
 
-- [ ] Let the user choose the database file.
 - [ ] Add a tagging system. To start with:
   - Tags can be created and deleted.
   - Every task has exactly one tag; "untagged" is itself a tag. (This may
@@ -137,10 +152,12 @@ Known follow-ups found while reading the code, none of them started:
 - [ ] Toggling a daily star is not an undo step of its own, yet stars are part
   of each snapshot, so undoing an earlier change also reverts stars toggled
   since. Either record the toggle or leave stars out of snapshots.
-- [ ] `spoonfeed.db` is opened relative to the working directory (`run` in
-  `spoonfeed/native.py`). Launching from another folder silently starts an
-  empty database there. Resolve the path next to `app.py` or in a per-user data
-  directory, and decide how an existing file is found.
+- [ ] Before the user has picked a database, `spoonfeed.db` is still opened
+  relative to the working directory (`DEFAULT_DATABASE_PATH` in
+  `spoonfeed/native.py`), so launching from another folder silently starts an
+  empty database there. A picked database is remembered by absolute path and
+  does not have this problem. Consider resolving the default next to `app.py`
+  or in a per-user data directory, and decide how an existing file is found.
 - [ ] A **View as of** time in the past hides repeating occurrences that were
   completed after that time: `_visible_occurrences` honours the time of an
   occurrence's deletion but not of its completion. Ordinary tasks honour both.

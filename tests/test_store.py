@@ -6,7 +6,7 @@ import sqlite3
 from tempfile import TemporaryDirectory
 import unittest
 
-from spoonfeed.store import TaskStore
+from spoonfeed.store import TaskStore, check_database_file
 
 
 NOW = datetime(2026, 8, 21, 18, 0, tzinfo=timezone.utc)
@@ -250,6 +250,43 @@ class TaskStoreTests(unittest.TestCase):
         self.assertEqual(
             sorted(task.wont_do for task in migrated.list_visible(NOW, recent_closed_since=start) if not task.is_active),
             [False, False, False, True],
+        )
+
+    def test_check_database_file_accepts_only_new_empty_or_spoonfeed_files(self) -> None:
+        folder = Path(self.directory.name)
+        # A database Spoonfeed made, a file that does not exist yet, and an
+        # empty file are all usable.
+        check_database_file(folder / "tasks.db")
+        check_database_file(folder / "not-created-yet.db")
+        (folder / "empty.db").touch()
+        check_database_file(folder / "empty.db")
+        self.assertFalse((folder / "not-created-yet.db").exists())
+
+        (folder / "notes.txt").write_text("Plain text that is certainly not a database. " * 8)
+        foreign = sqlite3.connect(folder / "foreign.db")
+        foreign.execute("CREATE TABLE recipes (name TEXT)")
+        foreign.commit()
+        foreign.close()
+        lookalike = sqlite3.connect(folder / "lookalike.db")
+        lookalike.execute("CREATE TABLE tasks (id INTEGER PRIMARY KEY, summary TEXT)")
+        lookalike.commit()
+        lookalike.close()
+        unusable = {
+            "notes.txt": "not a database file",
+            "foreign.db": "not one made by Spoonfeed",
+            "lookalike.db": "not one made by Spoonfeed",
+            "missing-folder/tasks.db": "does not exist",
+            ".": "is a folder",
+        }
+        for name, reason in unusable.items():
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, reason):
+                check_database_file(folder / name)
+
+        # Checking only reads: the other program's database gained no tables.
+        foreign = sqlite3.connect(folder / "foreign.db")
+        self.addCleanup(foreign.close)
+        self.assertEqual(
+            [row[0] for row in foreign.execute("SELECT name FROM sqlite_master WHERE type = 'table'")], ["recipes"]
         )
 
     def test_next_deferred_time_ignores_closed_and_already_visible_tasks(self) -> None:
