@@ -16,10 +16,25 @@ import sqlite3
 import sys
 from typing import Callable, Optional, Union
 
-from PySide6.QtCore import QDateTime, QEvent, QObject, QSettings, QSize, Qt, QTimer, QUrl, Signal
-from PySide6.QtGui import QColor, QCloseEvent, QKeyEvent, QMouseEvent, QPainter, QPaintEvent, QPalette, QPixmap
+from PySide6.QtCore import QDateTime, QEvent, QMimeData, QObject, QPoint, QSettings, QSize, Qt, QTimer, QUrl, Signal
+from PySide6.QtGui import (
+    QColor,
+    QCloseEvent,
+    QDrag,
+    QDragEnterEvent,
+    QDragLeaveEvent,
+    QDragMoveEvent,
+    QDropEvent,
+    QKeyEvent,
+    QMouseEvent,
+    QPainter,
+    QPaintEvent,
+    QPalette,
+    QPixmap,
+)
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtWidgets import (
+    QAbstractItemView,
     QApplication,
     QButtonGroup,
     QCheckBox,
@@ -76,6 +91,13 @@ DATABASE_FILE_FILTER = "Spoonfeed databases (*.db);;All files (*)"
 TAG_LABEL_MAXIMUM_WIDTH = 120
 # Keys the main window already acts on, which a tag hotkey therefore cannot
 # use, each with what it does (shown when the user tries to take one).
+# Marks a drag as a task row being moved within the task list, so that text
+# or files dragged in from elsewhere are not taken for one.
+TASK_DRAG_MIME_TYPE = "application/x-spoonfeed-task-row"
+# While a row is dragged this close to the top or bottom edge of the list,
+# the list scrolls, by this much for each movement of the mouse.
+DRAG_SCROLL_MARGIN = 32
+DRAG_SCROLL_STEP = 24
 RESERVED_HOTKEYS = {
     "N": "opens a new task",
     "M": "opens a new low-energy task",
@@ -415,7 +437,8 @@ class TagsDialog(QDialog):
         explanation = QLabel(
             "Checked tags are shown in the task list. Hiding a task hides its subtasks too. "
             "A task that is due is shown whatever its tag. "
-            "Give a tag a hotkey to switch the task list to that tag alone with one key press."
+            "Give a tag a hotkey to switch the task list to that tag alone with one key press. "
+            "Drag tags to put them in the order you want."
         )
         explanation.setWordWrap(True)
         layout.addWidget(explanation)
@@ -429,6 +452,12 @@ class TagsDialog(QDialog):
         for tag in store.list_tags():
             self._add_item(tag.name, tag.id, shown_tag_ids is None or tag.id in shown_tag_ids, tag.hotkey)
         self.tag_list.currentItemChanged.connect(lambda _current, _previous: self._selection_changed())
+        # Tags are dragged into the order they are listed in everywhere.
+        self.tag_list.setDragDropMode(QAbstractItemView.DragDropMode.InternalMove)
+        self.tag_list.setDefaultDropAction(Qt.DropAction.MoveAction)
+        # Saved once the list has finished the move: the list is still in
+        # the middle of it when it sends this signal.
+        self.tag_list.model().rowsMoved.connect(lambda *_: QTimer.singleShot(0, self.save_tag_order))
         layout.addWidget(self.tag_list, 1)
 
         list_actions = QHBoxLayout()
@@ -486,7 +515,12 @@ class TagsDialog(QDialog):
         item.setData(self.TAG_ID_ROLE, tag_id)
         item.setData(self.NAME_ROLE, name)
         self._show_item_hotkey(item, hotkey)
-        item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+        # Not a drop target itself: a dragged tag lands between two tags,
+        # never on top of one.
+        item.setFlags((item.flags() | Qt.ItemFlag.ItemIsUserCheckable) & ~Qt.ItemFlag.ItemIsDropEnabled)
+        if tag_id is None:
+            # "Untagged" is not a tag the user made, and stays first.
+            item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsDragEnabled)
         item.setCheckState(Qt.CheckState.Checked if shown else Qt.CheckState.Unchecked)
         return item
 
@@ -495,6 +529,21 @@ class TagsDialog(QDialog):
         item.setData(self.HOTKEY_ROLE, hotkey)
         name = item.data(self.NAME_ROLE)
         item.setText(f"{name}   [{hotkey}]" if hotkey else name)
+
+    def save_tag_order(self) -> None:
+        """Store the order the tags were dragged into."""
+        items = [self.tag_list.item(index) for index in range(self.tag_list.count())]
+        untagged = next((item for item in items if item.data(self.TAG_ID_ROLE) is None), None)
+        if untagged is not None and self.tag_list.row(untagged) != 0:
+            # A tag was dropped above "Untagged"; put that back on top.
+            was_current = self.tag_list.currentItem()
+            self.tag_list.insertItem(0, self.tag_list.takeItem(self.tag_list.row(untagged)))
+            self.tag_list.setCurrentItem(was_current)
+        tag_ids = [item.data(self.TAG_ID_ROLE) for item in items if item.data(self.TAG_ID_ROLE) is not None]
+        try:
+            self.store.reorder_tags(tag_ids)
+        except ValueError as error:
+            QMessageBox.warning(self, "Could not reorder tags", str(error))
 
     def _selection_changed(self) -> None:
         """Point the delete button and the hotkey field at the highlighted tag."""
@@ -617,6 +666,50 @@ class TagHistoryDialog(QDialog):
         layout.addWidget(buttons)
 
 
+class TaskListContainer(QWidget):
+    """The widget holding the task rows, which a dragged row can be dropped on.
+
+    It only passes on what happens; ``SpoonfeedWindow`` decides where a row
+    may go. Each callback gets the vertical position of the mouse in this
+    widget. ``on_drag_move`` answers whether a drop there would be accepted.
+    """
+
+    def __init__(
+        self,
+        on_drag_move: Callable[[int], bool],
+        on_drop: Callable[[int], None],
+        on_drag_leave: Callable[[], None],
+    ) -> None:
+        super().__init__()
+        self.on_drag_move = on_drag_move
+        self.on_drop = on_drop
+        self.on_drag_leave = on_drag_leave
+        self.setAcceptDrops(True)
+
+    def dragEnterEvent(self, event: QDragEnterEvent) -> None:
+        if event.mimeData().hasFormat(TASK_DRAG_MIME_TYPE):
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dragMoveEvent(self, event: QDragMoveEvent) -> None:
+        if event.mimeData().hasFormat(TASK_DRAG_MIME_TYPE) and self.on_drag_move(event.position().toPoint().y()):
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dragLeaveEvent(self, event: QDragLeaveEvent) -> None:
+        self.on_drag_leave()
+        event.accept()
+
+    def dropEvent(self, event: QDropEvent) -> None:
+        if event.mimeData().hasFormat(TASK_DRAG_MIME_TYPE):
+            self.on_drop(event.position().toPoint().y())
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+
 class TaskRow(QFrame):
     """A visible task with native per-task actions and double-click editing."""
 
@@ -636,10 +729,16 @@ class TaskRow(QFrame):
         tags: Optional[list[Tag]] = None,
         on_set_tag: Optional[Callable[[Task, Optional[int]], None]] = None,
         on_show_tag_history: Optional[Callable[[Task], None]] = None,
+        on_start_drag: Optional[Callable[["TaskRow", QPoint], None]] = None,
     ) -> None:
         super().__init__()
         self.task = task
         self.on_edit = on_edit
+        # Called when the user starts dragging this row to reorder it. Only
+        # open tasks have a place in the order to change.
+        self.on_start_drag = on_start_drag if task.is_active else None
+        # Where the left button went down, until it is released or a drag starts.
+        self._press_position: Optional[QPoint] = None
         self.setFrameShape(QFrame.Shape.StyledPanel)
         self.setFrameShadow(QFrame.Shadow.Raised)
         if task.low_energy:
@@ -795,6 +894,36 @@ class TaskRow(QFrame):
     def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:
         self.on_edit(self.task)
         event.accept()
+
+    # Dragging a row reorders it. The row's labels pass mouse events they do
+    # not use up to the row, so a drag can start anywhere on it except on a
+    # button. A press only becomes a drag once the mouse has moved a little,
+    # which keeps clicks and double-clicks working.
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.LeftButton and self.on_start_drag is not None:
+            self._press_position = event.position().toPoint()
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:
+        if (
+            self._press_position is not None
+            and self.on_start_drag is not None
+            and event.buttons() & Qt.MouseButton.LeftButton
+            and (event.position().toPoint() - self._press_position).manhattanLength()
+            >= QApplication.startDragDistance()
+        ):
+            pressed_at = self._press_position
+            self._press_position = None
+            # Nothing may touch this row after the call: the list is rebuilt
+            # when the drag ends.
+            self.on_start_drag(self, pressed_at)
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        self._press_position = None
+        super().mouseReleaseEvent(event)
 
 
 class CompletedHistoryRow(QFrame):
@@ -999,7 +1128,13 @@ class SpoonfeedWindow(QMainWindow):
         self.database_button.setMenu(database_menu)
         header.addWidget(self.database_button)
         layout.addLayout(header)
-        layout.addWidget(QLabel("Double-click a task to edit. Hold Shift for Delete, Won't do, and Add successor actions."))
+        hint = QLabel(
+            "Double-click a task to edit. Drag a task to reorder it. "
+            "Hold Shift for Delete, Won't do, and Add successor actions."
+        )
+        # Wrapping keeps this line from setting how narrow the window can be.
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
 
         view_bar = QHBoxLayout()
         view_bar.addWidget(QLabel("View as of"))
@@ -1053,9 +1188,20 @@ class SpoonfeedWindow(QMainWindow):
 
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
-        self.task_container = QWidget()
+        self.task_container = TaskListContainer(self._task_drag_moved, self._task_dropped, self._hide_drop_line)
         self.task_layout = QVBoxLayout(self.task_container)
         self.task_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
+        # The task whose row is being dragged, while a drag is under way.
+        self.dragged_task: Optional[Task] = None
+        # Set when the list should have been rebuilt during a drag; it is
+        # rebuilt when the drag ends instead (see ``refresh``).
+        self._refresh_after_drag = False
+        # A line across the list showing where the dragged row would land.
+        self.drop_line = QFrame(self.task_container)
+        self.drop_line.setObjectName("task-drop-line")
+        self.drop_line.setFixedHeight(3)
+        self.drop_line.setStyleSheet("background-color: palette(highlight);")
+        self.drop_line.hide()
         scroll.setWidget(self.task_container)
         use_viewport_width(scroll, self.task_container)
         self.task_scroll = scroll
@@ -1279,6 +1425,121 @@ class SpoonfeedWindow(QMainWindow):
         self.as_of_input.blockSignals(False)
         self.refresh()
 
+    # --- Dragging a task row to reorder it -----------------------------------
+    #
+    # A task can be moved among the open tasks with the same parent: top-level
+    # tasks among top-level tasks, subtasks among the subtasks of one task.
+    # Dragging never changes a task's parent; the task form does that.
+
+    def start_task_drag(self, row: TaskRow, pressed_at: QPoint) -> None:
+        """Drag a row until the user drops it, then show the result."""
+        self.dragged_task = row.task
+        drag = QDrag(self)
+        mime_data = QMimeData()
+        mime_data.setData(TASK_DRAG_MIME_TYPE, b"")
+        drag.setMimeData(mime_data)
+        # The row itself follows the mouse, held where it was grabbed.
+        drag.setPixmap(row.grab())
+        drag.setHotSpot(pressed_at)
+        try:
+            # Returns when the mouse button is released, wherever that is.
+            drag.exec(Qt.DropAction.MoveAction)
+        finally:
+            self.dragged_task = None
+            self._hide_drop_line()
+            if self._refresh_after_drag:
+                self._refresh_after_drag = False
+                self.refresh()
+
+    def _task_rows(self) -> list[TaskRow]:
+        """The task rows now in the list, top to bottom."""
+        widgets = (self.task_layout.itemAt(index).widget() for index in range(self.task_layout.count()))
+        return [widget for widget in widgets if isinstance(widget, TaskRow)]
+
+    def task_drop_target(self, y: int) -> Optional[tuple[Optional[int], int, int]]:
+        """Work out where the dragged task would go if dropped at height ``y``.
+
+        Returns ``None`` when there is nowhere to move it to. Otherwise the
+        id of the task it would be placed before (``None`` for after the last
+        one), and where to draw the line that shows this: its vertical
+        position and its left edge, both within the task container.
+        """
+        dragged = self.dragged_task
+        if dragged is None:
+            return None
+        rows = self._task_rows()
+        # The rows it can be placed next to. A repeating task can have
+        # several rows; all of them move together, so none of them counts.
+        sibling_indexes = [
+            index
+            for index, row in enumerate(rows)
+            if row.task.is_active and row.task.parent_id == dragged.parent_id and row.task.id != dragged.id
+        ]
+        if not sibling_indexes:
+            return None
+        gap = self.task_layout.spacing() // 2
+        # The row the mouse is above the middle of; the task lands before the
+        # first sibling from there on. Rows in between are subtasks of an
+        # earlier sibling, which stay with it.
+        pointed_at = next((index for index, row in enumerate(rows) if y < row.geometry().center().y()), len(rows))
+        before_index = next((index for index in sibling_indexes if index >= pointed_at), None)
+        if before_index is not None:
+            before_row = rows[before_index]
+            return before_row.task.id, before_row.geometry().top() - gap - 1, before_row.geometry().left()
+        # After the last sibling, which means below its subtasks. The dragged
+        # task may itself be the last one listed.
+        last_index = max(
+            index
+            for index, row in enumerate(rows)
+            if row.task.is_active and row.task.parent_id == dragged.parent_id
+        )
+        level = rows[last_index].task.depth
+        while last_index + 1 < len(rows) and rows[last_index + 1].task.depth > level:
+            last_index += 1
+        return None, rows[last_index].geometry().bottom() + gap, rows[sibling_indexes[-1]].geometry().left()
+
+    def _task_drag_moved(self, y: int) -> bool:
+        """Show where the dragged row would land; say whether it can be dropped."""
+        # Near the top or bottom edge, scroll so that the rest of a long
+        # list can be reached.
+        bar = self.task_scroll.verticalScrollBar()
+        y_in_view = y - bar.value()
+        if y_in_view < DRAG_SCROLL_MARGIN:
+            bar.setValue(bar.value() - DRAG_SCROLL_STEP)
+        elif y_in_view > self.task_scroll.viewport().height() - DRAG_SCROLL_MARGIN:
+            bar.setValue(bar.value() + DRAG_SCROLL_STEP)
+        target = self.task_drop_target(y)
+        if target is None:
+            self._hide_drop_line()
+            return False
+        _before_id, line_y, line_left = target
+        # The line starts at the indent of the rows it sits between, which
+        # shows the level the task stays on.
+        indent = (self.dragged_task.depth if self.dragged_task is not None else 0) * 24
+        self.drop_line.setGeometry(
+            line_left + indent, line_y, max(self.task_container.width() - 2 * line_left - indent, 24), 3
+        )
+        self.drop_line.raise_()
+        self.drop_line.show()
+        return True
+
+    def _hide_drop_line(self) -> None:
+        self.drop_line.hide()
+
+    def _task_dropped(self, y: int) -> None:
+        """Move the dragged task to where it was dropped."""
+        dragged = self.dragged_task
+        target = self.task_drop_target(y)
+        self._hide_drop_line()
+        if dragged is None or target is None:
+            return
+        try:
+            self.store.move_task(dragged.id, target[0])
+        except ValueError as error:
+            QMessageBox.warning(self, "Could not move task", str(error))
+        # The list is rebuilt when ``start_task_drag`` finishes.
+        self._refresh_after_drag = True
+
     def _view_as_of_time(self) -> datetime:
         """Return the exact point in time represented by the active task view."""
         return utc_now() if self.viewing_now else TaskDialog._utc_value(self.as_of_input)
@@ -1393,6 +1654,11 @@ class SpoonfeedWindow(QMainWindow):
 
     def refresh(self) -> None:
         """Rebuild the list so every action reflects the current SQLite state."""
+        if self.dragged_task is not None:
+            # Rebuilding deletes every row, the one under the mouse included.
+            # A timer may ask for that in the middle of a drag; wait.
+            self._refresh_after_drag = True
+            return
         while self.task_layout.count():
             item = self.task_layout.takeAt(0)
             if item.widget() is not None:
@@ -1441,6 +1707,7 @@ class SpoonfeedWindow(QMainWindow):
                         tags=tags,
                         on_set_tag=self.set_task_tag,
                         on_show_tag_history=self.show_tag_history,
+                        on_start_drag=self.start_task_drag,
                     )
                 )
                 # A parent reports active children hidden by their own defer
