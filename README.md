@@ -89,6 +89,12 @@ which counts as a tag of its own.
   reads, for example, "Tags: 2 of 5". **Show all** ticks everything again.
 - A due date outranks the filter: an open task whose due date has arrived is
   shown whatever its tag.
+- A tag can have a hotkey. In the tag list, select a tag (**Untagged**
+  included) and type a letter or digit in the **Hotkey** field; empty the
+  field to remove it. In the task list, pressing that key shows only that tag,
+  and the button reads, for example, "Tags: Work". Pressing the same key
+  again shows all tags. The keys Spoonfeed already uses (`N`, `M`, `L`, `H`,
+  `T` and `D`) cannot be tag hotkeys, and two tags cannot share a key.
 - A subtask or successor added from a row starts with that row's tag. With
   exactly one tag ticked, a new task starts with that tag.
 - Spoonfeed keeps a tag history for every task: each time a task's tag
@@ -130,6 +136,8 @@ repeat intervals if their old application used a different time unit.
 - Press `M` to open a new task form with **Low energy task** already selected.
 - Press `L` to show only low-energy tasks, or press it again to return to all
   tasks. `H` similarly switches to—and clears—the non-low-energy task filter.
+- Press a tag's hotkey to show only that tag, or press it again to return to
+  all tags. Hotkeys are assigned in the tag list (see Tags above).
 - Press `T`, or click **Checked off since**, to open the completed-task history
   window. Adjust its datetime to change the lower bound.
 - The main list contains active tasks whose defer time has passed, ordered by

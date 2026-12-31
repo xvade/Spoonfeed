@@ -354,6 +354,76 @@ class TaskStoreTests(unittest.TestCase):
         # A deleted tag's name is free again.
         self.assertEqual(self.store.create_tag("Home").name, "Home")
 
+    def test_tag_hotkeys_are_single_unique_letters_or_digits(self) -> None:
+        work = self.store.create_tag("Work")
+        home = self.store.create_tag("Home")
+        self.assertEqual(self.store.tag_hotkeys(), {})
+
+        self.assertEqual(self.store.set_tag_hotkey(work.id, "w"), "W")
+        self.assertEqual(self.store.set_tag_hotkey(None, "0"), "0")
+        self.assertEqual(self.store.tag_hotkeys(), {"W": work.id, "0": None})
+        self.assertEqual([(tag.name, tag.hotkey) for tag in self.store.list_tags()], [("Home", None), ("Work", "W")])
+
+        for bad_hotkey in ("ww", "-", "é", " w w "):
+            with self.subTest(hotkey=bad_hotkey), self.assertRaisesRegex(ValueError, "single letter"):
+                self.store.set_tag_hotkey(home.id, bad_hotkey)
+        # A key belongs to one tag at a time, untagged included.
+        with self.assertRaisesRegex(ValueError, 'already the hotkey of "Work"'):
+            self.store.set_tag_hotkey(home.id, "W")
+        with self.assertRaisesRegex(ValueError, 'already the hotkey of "Untagged"'):
+            self.store.set_tag_hotkey(home.id, "0")
+        with self.assertRaisesRegex(ValueError, 'already the hotkey of "Work"'):
+            self.store.set_tag_hotkey(None, "w")
+        with self.assertRaises(ValueError):
+            self.store.set_tag_hotkey(home.id + 100, "x")
+        # Giving a tag the key it already has is fine, and a tag can move to
+        # another key, which frees the old one.
+        self.assertEqual(self.store.set_tag_hotkey(work.id, "W"), "W")
+        self.assertEqual(self.store.set_tag_hotkey(work.id, "k"), "K")
+        self.assertEqual(self.store.set_tag_hotkey(home.id, "w"), "W")
+        self.assertEqual(self.store.tag_hotkeys(), {"K": work.id, "W": home.id, "0": None})
+
+        # Clearing, by None or by an empty string.
+        self.assertIsNone(self.store.set_tag_hotkey(home.id, None))
+        self.assertIsNone(self.store.set_tag_hotkey(None, ""))
+        self.assertEqual(self.store.tag_hotkeys(), {"K": work.id})
+        # Undo and redo cover hotkeys, the one for untagged included.
+        self.assertTrue(self.store.undo())
+        self.assertEqual(self.store.tag_hotkeys(), {"K": work.id, "0": None})
+        self.assertTrue(self.store.redo())
+        self.assertEqual(self.store.tag_hotkeys(), {"K": work.id})
+
+        # A deleted tag gives its key back.
+        self.store.delete_tag(work.id)
+        self.assertEqual(self.store.tag_hotkeys(), {})
+        self.assertEqual(self.store.set_tag_hotkey(home.id, "k"), "K")
+
+    def test_database_with_tags_from_before_hotkeys_is_migrated(self) -> None:
+        legacy_path = Path(self.directory.name) / "tags-without-hotkeys.db"
+        connection = sqlite3.connect(legacy_path)
+        connection.execute(
+            """
+            CREATE TABLE tags (
+                id INTEGER PRIMARY KEY,
+                name TEXT NOT NULL UNIQUE COLLATE NOCASE CHECK(length(trim(name)) > 0),
+                created_at TEXT NOT NULL
+            )
+            """
+        )
+        connection.execute("INSERT INTO tags(name, created_at) VALUES ('Work', ?)", (NOW.isoformat(),))
+        connection.commit()
+        connection.close()
+
+        migrated = TaskStore(legacy_path)
+        self.addCleanup(migrated.close)
+        self.assertEqual(migrated.list_tags(), [Tag(id=1, name="Work", hotkey=None)])
+        migrated.set_tag_hotkey(1, "w")
+        migrated.set_tag_hotkey(None, "u")
+        self.assertEqual(migrated.tag_hotkeys(), {"W": 1, "U": None})
+        self.assertTrue(migrated.undo())
+        self.assertTrue(migrated.undo())
+        self.assertEqual(migrated.tag_hotkeys(), {})
+
     def test_every_task_has_one_tag_and_untagged_is_the_default(self) -> None:
         work = self.store.create_tag("Work")
         home = self.store.create_tag("Home")
