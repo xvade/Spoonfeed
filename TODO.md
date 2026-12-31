@@ -4,6 +4,34 @@
 
 Newest first at the top, then roughly in the order the features were added.
 
+- Added drag-to-reorder for tasks and tags, as xvade asked on 2026-12-31.
+  - Storage: a nullable `position` column on `tasks` and on `tags`, added by
+    in-place migration. It stays NULL until something is dragged, and NULL
+    sorts after every position, in the old order (creation time for tasks,
+    name for tags). So nothing changes in a database until its user drags,
+    and whatever is created afterwards goes to the end.
+  - Tasks: `TaskStore.move_task(task_id, before_task_id=None)` reorders a
+    task among the open tasks with the same parent and renumbers all of
+    them. It never changes a parent. `TaskStore._sibling_order` is the one
+    sort key, used by `_order_visible_tasks` and by `move_task`. A task given
+    another parent in the form loses its position (`update_task`).
+  - Tags: `TaskStore.reorder_tags(tag_ids)`; `list_tags` returns that order.
+  - Both are undo steps; a move that changes nothing is not.
+  - Tags dialog: the list uses Qt's built-in internal move. `save_tag_order`
+    runs after each move and puts "Untagged" back on top if needed.
+  - Task list: rows are plain widgets, not an item view, so the drag is done
+    by hand in `native.py`. `TaskRow` starts it (mouse press, then movement
+    past Qt's drag distance); `SpoonfeedWindow.start_task_drag` runs the
+    `QDrag`; `TaskListContainer` receives the drop; `task_drop_target` turns
+    a mouse height into "before which task" and where to draw `drop_line`.
+    `refresh()` does nothing while a drag is under way and runs when it ends,
+    because rebuilding the list deletes the row being dragged.
+  - Not done: dragging a task onto another to make it a subtask, dragging
+    closed tasks, and moving "Untagged" in the tag list.
+  - Unverified by eye: the drag was only run in tests, where the `QDrag`
+    itself is replaced by a stand-in. How it looks and feels on the Mac
+    (the picture following the mouse, the line, scrolling near the edges)
+    needs a human to try it.
 - The tag filter now hides the subtasks of a task it hides, as xvade asked on
   2026-12-31. Before, each task was judged by its own tag alone, so a subtask
   with a shown tag stayed behind, indented under nothing.
@@ -215,11 +243,8 @@ established task rules.
 
 Requested by xvade on 2026-12-31 and not started yet:
 
-- [ ] Drag to reorder: "let me drag tasks and tags around to reorder them in
-  their respective editors". Tasks in the main task list and tags in the tag
-  list (`TagsDialog`). Today tasks are ordered by creation time
-  (`TaskStore._order_visible_tasks`) and tags alphabetically
-  (`TaskStore.list_tags`), so both need a stored position.
+- [ ] "change the "repeats at..." text to just "repeats" and make the text
+  color lighter in dark mode".
 
 Everything else xvade requested on 2026-12-31 is done; see the top of this
 file.

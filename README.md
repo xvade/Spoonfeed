@@ -92,6 +92,10 @@ which counts as a tag of its own.
 - A due date outranks the filter: an open task whose due date has arrived is
   shown whatever its tag, and whatever its parent's tag. If its parent is
   hidden, it is listed as a top-level task until the parent is shown again.
+- Drag tags in the tag list to put them in any order; the task rows' tag
+  menus and the task form list them in the same order. **Untagged** stays
+  first. Until you move one, tags are in alphabetical order; a tag made after
+  that is added at the end.
 - A tag can have a hotkey. In the tag list, select a tag (**Untagged**
   included) and type a letter or digit in the **Hotkey** field; empty the
   field to remove it. In the task list, pressing that key shows only that tag,
@@ -146,6 +150,13 @@ repeat intervals if their old application used a different time unit.
 - The main list contains active tasks whose defer time has passed, ordered by
   creation time, with subtasks indented under their parent. A task waiting on
   an open predecessor stays out of the list.
+- Drag a task up or down to reorder it; a line shows where it will land. Start
+  the drag anywhere on the row except on a button. A task moves among the
+  tasks on its own level: top-level tasks among each other, subtasks among
+  the subtasks of the same task, so dragging never changes a task's parent
+  (the task form does that). A parent takes its subtasks along, and all the
+  occurrences of a repeating task move together. New tasks are added at the
+  end. Undo (Cmd+Z) takes a move back.
 - Double-click a task to edit its name, notes, low-energy flag, visibility
   time, repeat schedule, parent, predecessor, or due date.
 - **Complete** stores a completion timestamp and removes the task from the

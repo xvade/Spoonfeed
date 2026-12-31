@@ -12,7 +12,7 @@ from datetime import date, datetime, timedelta, timezone
 from itertools import chain
 from pathlib import Path
 import sqlite3
-from typing import Collection, Optional, Union
+from typing import Collection, Optional, Sequence, Union
 
 
 SnapshotTable = tuple[tuple[object, ...], ...]
@@ -140,6 +140,10 @@ class Task:
     # On a repeating series this is the default its occurrences start with,
     # and on an occurrence it is that occurrence's own tag.
     tag_id: Optional[int] = None
+    # Where the user dragged the task to among the tasks with the same
+    # parent. ``None`` until it or one of those tasks has been moved; such
+    # tasks keep their creation order, after any that have a position.
+    position: Optional[int] = None
     parent_id: Optional[int] = None
     depth: int = 0
     hidden_child_count: int = 0
@@ -253,6 +257,11 @@ class TaskStore:
         tag_columns = {row["name"] for row in self.connection.execute("PRAGMA table_info(tags)")}
         if "hotkey" not in tag_columns:
             self.connection.execute("ALTER TABLE tags ADD COLUMN hotkey TEXT")
+        # ``position`` (here and on ``tasks``) is the order the user dragged
+        # things into. It stays NULL until the first drag, so a database in
+        # which nothing was ever moved keeps its original order.
+        if "position" not in tag_columns:
+            self.connection.execute("ALTER TABLE tags ADD COLUMN position INTEGER")
         # Small per-database values that belong to no single task or tag.
         self.connection.execute(
             """
@@ -287,6 +296,8 @@ class TaskStore:
         # Existing local databases predate repeating tasks. SQLite can add the
         # nullable columns in place, preserving every task the user already has.
         columns = {row["name"] for row in self.connection.execute("PRAGMA table_info(tasks)")}
+        if "position" not in columns:
+            self.connection.execute("ALTER TABLE tasks ADD COLUMN position INTEGER")
         if "repeat_interval_seconds" not in columns:
             self.connection.execute("ALTER TABLE tasks ADD COLUMN repeat_interval_seconds INTEGER")
         if "repeat_start_at" not in columns:
@@ -823,7 +834,7 @@ class TaskStore:
             UPDATE tasks
             SET title = ?, notes = ?, defer_at = ?, low_energy = ?,
                 repeat_interval_seconds = ?, repeat_start_at = ?
-                , parent_id = ?, predecessor_id = ?, due_at = ?, tag_id = ?
+                , parent_id = ?, predecessor_id = ?, due_at = ?, tag_id = ?, position = ?
             WHERE id = ? AND completed_at IS NULL AND deleted_at IS NULL
             """,
             (
@@ -837,6 +848,11 @@ class TaskStore:
                 predecessor_id,
                 to_storage(due_at) if due_at is not None else None,
                 new_tag_id,
+                # A position is a place among one parent's subtasks. Under
+                # another parent it means nothing, so the task joins the
+                # never-placed tasks there, which follow the placed ones in
+                # creation order.
+                current.position if parent_id == current.parent_id else None,
                 task_id,
             ),
         )
@@ -849,11 +865,96 @@ class TaskStore:
         return self.get_task(task_id)
 
     def list_tags(self) -> list[Tag]:
-        """Return every tag the user has made, in alphabetical order."""
+        """Return every tag the user has made, in the user's order.
+
+        That is the order they were dragged into (``reorder_tags``). Tags
+        never moved, and tags made since the last move, follow in
+        alphabetical order.
+        """
         rows = self.connection.execute(
-            "SELECT id, name, hotkey FROM tags ORDER BY name COLLATE NOCASE, id"
+            "SELECT id, name, hotkey FROM tags ORDER BY position IS NULL, position, name COLLATE NOCASE, id"
         ).fetchall()
         return [Tag(id=row["id"], name=row["name"], hotkey=row["hotkey"]) for row in rows]
+
+    def reorder_tags(self, tag_ids: Sequence[int]) -> bool:
+        """Put the tags in the given order, which must name every tag once.
+
+        Returns whether anything changed; putting the tags in the order they
+        already have is not recorded as an undo step.
+        """
+        current = [tag.id for tag in self.list_tags()]
+        wanted = list(tag_ids)
+        if sorted(wanted) != sorted(current):
+            raise ValueError("The new order must list every tag exactly once")
+        if wanted == current:
+            return False
+        before = self._snapshot()
+        self.connection.executemany(
+            "UPDATE tags SET position = ? WHERE id = ?",
+            [(position, tag_id) for position, tag_id in enumerate(wanted, start=1)],
+        )
+        self.connection.commit()
+        self._record_action(before)
+        return True
+
+    def move_task(self, task_id: int, before_task_id: Optional[int] = None) -> bool:
+        """Move a task to just before another task with the same parent.
+
+        With ``before_task_id`` left out, the task goes after all of them.
+        Tasks are only reordered among the open tasks that share their
+        parent (top-level tasks among top-level tasks); this never changes
+        whose subtask a task is. A repeating series moves as a whole.
+
+        Returns whether anything changed; a move that leaves the task where
+        it is, is not recorded as an undo step.
+        """
+        task = self.get_task(task_id)
+        if not task.is_active:
+            raise ValueError("Only active tasks can be moved")
+        rows = self.connection.execute(
+            """
+            SELECT * FROM tasks
+            WHERE parent_id IS ? AND completed_at IS NULL AND deleted_at IS NULL
+            """,
+            (task.parent_id,),
+        ).fetchall()
+        siblings = sorted((self._task_from_row(row) for row in rows), key=self._sibling_order)
+        current = [sibling.id for sibling in siblings]
+        wanted = [sibling_id for sibling_id in current if sibling_id != task_id]
+        if before_task_id is None:
+            wanted.append(task_id)
+        elif before_task_id == task_id:
+            raise ValueError("A task cannot be moved before itself")
+        elif before_task_id not in wanted:
+            raise ValueError("A task can only be moved among the open tasks that share its parent")
+        else:
+            wanted.insert(wanted.index(before_task_id), task_id)
+        if wanted == current:
+            return False
+        before = self._snapshot()
+        # Every sibling gets a position, so that the order no longer depends
+        # on which of them had one before.
+        self.connection.executemany(
+            "UPDATE tasks SET position = ? WHERE id = ?",
+            [(position, sibling_id) for position, sibling_id in enumerate(wanted, start=1)],
+        )
+        self.connection.commit()
+        self._record_action(before)
+        return True
+
+    @staticmethod
+    def _sibling_order(task: Task) -> tuple[object, ...]:
+        """Sort key for tasks that share a parent.
+
+        Tasks the user has placed come first, in that order. The rest follow
+        in the order Spoonfeed has always used: by creation time, and for
+        top-level tasks then by when they (or, for a repeating task, this
+        occurrence) became visible.
+        """
+        placed = (task.position is None, task.position or 0, task.created_at)
+        if task.parent_id is None:
+            return (*placed, task.occurrence_at or task.defer_at, task.id)
+        return (*placed, task.id)
 
     def tag_hotkeys(self) -> dict[str, Optional[int]]:
         """Return every assigned hotkey and the tag it selects.
@@ -1507,7 +1608,7 @@ class TaskStore:
         for task in visible_normal:
             children.setdefault(task.parent_id, []).append(task)
         for task_list in children.values():
-            task_list.sort(key=lambda task: (task.created_at, task.id))
+            task_list.sort(key=self._sibling_order)
         hidden_counts: dict[int, int] = {}
         for task in active_normal:
             if task.parent_id is not None and task.id not in visible_by_id:
@@ -1520,7 +1621,7 @@ class TaskStore:
 
         roots: list[Task] = [task for task in visible_normal if task.parent_id is None]
         roots.extend(visible_repeats)
-        roots.sort(key=lambda task: (task.created_at, task.occurrence_at or task.defer_at, task.id))
+        roots.sort(key=self._sibling_order)
         ordered: list[Task] = []
         for root in roots:
             append_branch(root, 0, ordered)
@@ -1628,6 +1729,7 @@ class TaskStore:
             already_done=bool(row["already_done"]),
             wont_do=bool(row["wont_do"]),
             tag_id=row["tag_id"],
+            position=row["position"],
             repeat_interval_seconds=row["repeat_interval_seconds"],
             repeat_start_at=from_storage(row["repeat_start_at"]),
             parent_id=row["parent_id"],

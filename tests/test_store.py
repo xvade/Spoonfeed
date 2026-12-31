@@ -762,6 +762,147 @@ class TaskStoreTests(unittest.TestCase):
             ],
         )
 
+    def test_tasks_can_be_moved_among_the_tasks_that_share_their_parent(self) -> None:
+        minute = timedelta(minutes=1)
+        created = NOW - timedelta(days=1)
+
+        def add(title: str, order: int, parent: object = None, **more: object) -> int:
+            return self.store.create_task(
+                title, created_at=created + order * minute, parent_id=parent, **more  # type: ignore[arg-type]
+            ).id
+
+        a = add("A", 0)
+        a1 = add("A1", 1, a)
+        a2 = add("A2", 2, a)
+        a3 = add("A3", 3, a)
+        b = add("B", 4)
+        c = add("C", 5)
+        later = add("Deferred", 6, defer_at=NOW + timedelta(days=1))
+
+        def shown(at: datetime = NOW) -> list[str]:
+            return [("  " * task.depth) + task.title for task in self.store.list_visible(at)]
+
+        # Never moved: creation order, as before.
+        self.assertEqual(shown(), ["A", "  A1", "  A2", "  A3", "B", "C"])
+        self.assertIsNone(self.store.get_task(a).position)
+
+        # A parent moves with its subtasks.
+        self.assertTrue(self.store.move_task(a, c))
+        self.assertEqual(shown(), ["B", "A", "  A1", "  A2", "  A3", "C"])
+        # Left out, the target is the end.
+        self.assertTrue(self.store.move_task(b))
+        self.assertEqual(shown(), ["A", "  A1", "  A2", "  A3", "C", "Deferred"][:5] + ["B"])
+        # Subtasks are reordered among themselves.
+        self.assertTrue(self.store.move_task(a3, a1))
+        self.assertTrue(self.store.move_task(a1))
+        self.assertEqual(shown(), ["A", "  A3", "  A2", "  A1", "C", "B"])
+
+        # Moving a task to where it already is changes nothing and is not an
+        # undo step.
+        self.assertFalse(self.store.move_task(b))
+        self.assertFalse(self.store.move_task(a3, a2))
+        self.assertFalse(self.store.move_task(a, c))
+        # A task hidden for now keeps its place in the order: it was last
+        # before B went to the end, so it now sits between C and B.
+        self.assertEqual(
+            shown(NOW + timedelta(days=2)), ["A", "  A3", "  A2", "  A1", "C", "Deferred", "B"]
+        )
+        self.assertTrue(self.store.move_task(later, a))
+
+        # Not across parents, not before itself, and not a closed task.
+        for task_id, target in ((a1, b), (b, a1), (b, b), (b, 999)):
+            with self.subTest(task=task_id, target=target), self.assertRaises(ValueError):
+                self.store.move_task(task_id, target)
+        self.store.complete_task(c, NOW)
+        with self.assertRaisesRegex(ValueError, "Only active tasks"):
+            self.store.move_task(c)
+        with self.assertRaises(ValueError):
+            self.store.move_task(b, c)
+
+        # New tasks go after the placed ones. So does a task given another
+        # parent: its old place means nothing there, so it joins the tasks
+        # that were never placed, which are in creation order.
+        d = add("D", 7)
+        a4 = add("A4", 8, a)
+        self.assertEqual(shown(), ["A", "  A3", "  A2", "  A1", "  A4", "B", "D"])
+        self.store.update_task(a3, "A3", "", created, parent_id=None)
+        self.assertEqual(shown(), ["A", "  A2", "  A1", "  A4", "B", "A3", "D"])
+        self.store.update_task(b, "B", "", created, parent_id=a)
+        self.assertEqual(shown(), ["A", "  A2", "  A1", "  B", "  A4", "A3", "D"])
+        # An edit that leaves the parent alone leaves the place alone.
+        self.store.update_task(a2, "A2 renamed", "", created, parent_id=a)
+        self.assertEqual(shown()[1:3], ["  A2 renamed", "  A1"])
+
+        # Each move is one undo step.
+        self.assertTrue(self.store.move_task(d, a))
+        self.assertEqual(shown()[0], "D")
+        self.assertTrue(self.store.undo())
+        self.assertEqual(shown()[0], "A")
+        self.assertTrue(self.store.redo())
+        self.assertEqual(shown()[0], "D")
+        self.assertEqual({a4, d} & {task.id for task in self.store.list_visible(NOW)}, {a4, d})
+
+    def test_a_repeating_series_moves_as_a_whole(self) -> None:
+        created = NOW - timedelta(days=1)
+        first = self.store.create_task("First", created_at=created)
+        series = self.store.create_task(
+            "Hourly",
+            created_at=created + timedelta(minutes=1),
+            repeat_interval_seconds=3_600,
+            repeat_start_at=NOW - timedelta(hours=1, minutes=30),
+        )
+        last = self.store.create_task("Last", created_at=created + timedelta(minutes=2))
+
+        def shown() -> list[str]:
+            return [task.title for task in self.store.list_visible(NOW, show_successors=True)]
+
+        self.assertEqual(shown(), ["First", "Hourly", "Hourly", "Last"])
+        self.assertTrue(self.store.move_task(series.id, first.id))
+        self.assertEqual(shown(), ["Hourly", "Hourly", "First", "Last"])
+        occurrences = [
+            task.occurrence_at
+            for task in self.store.list_visible(NOW, show_successors=True)
+            if task.id == series.id
+        ]
+        self.assertEqual(len(occurrences), 2)
+        self.assertEqual(occurrences, sorted(occurrences))  # Still oldest first.
+        self.assertTrue(self.store.move_task(last.id, series.id))
+        self.assertEqual(shown(), ["Last", "Hourly", "Hourly", "First"])
+
+    def test_tags_can_be_put_in_any_order(self) -> None:
+        work = self.store.create_tag("Work")
+        home = self.store.create_tag("Home")
+        garden = self.store.create_tag("Garden")
+
+        def names() -> list[str]:
+            return [tag.name for tag in self.store.list_tags()]
+
+        self.assertEqual(names(), ["Garden", "Home", "Work"])  # Alphabetical until moved.
+        self.assertFalse(self.store.reorder_tags([garden.id, home.id, work.id]))
+        self.assertTrue(self.store.reorder_tags([work.id, garden.id, home.id]))
+        self.assertEqual(names(), ["Work", "Garden", "Home"])
+
+        # Tags made after that go to the end, alphabetically among themselves.
+        self.store.create_tag("Zoo")
+        errands = self.store.create_tag("Errands")
+        self.assertEqual(names(), ["Work", "Garden", "Home", "Errands", "Zoo"])
+
+        for bad_order in ([work.id], [work.id, work.id, garden.id, home.id, errands.id], [*range(900, 905)]):
+            with self.subTest(order=bad_order), self.assertRaisesRegex(ValueError, "every tag exactly once"):
+                self.store.reorder_tags(bad_order)
+
+        # Deleting a tag leaves the others in order; undo restores the order.
+        self.store.delete_tag(garden.id)
+        self.assertEqual(names(), ["Work", "Home", "Errands", "Zoo"])
+        self.assertTrue(self.store.reorder_tags([tag.id for tag in reversed(self.store.list_tags())]))
+        self.assertEqual(names(), ["Zoo", "Errands", "Home", "Work"])
+        self.assertTrue(self.store.undo())
+        self.assertEqual(names(), ["Work", "Home", "Errands", "Zoo"])
+        # Hotkeys and names are untouched by reordering.
+        self.store.set_tag_hotkey(work.id, "w")
+        self.store.reorder_tags([home.id, work.id, errands.id, self.store.list_tags()[-1].id])
+        self.assertEqual([(tag.name, tag.hotkey) for tag in self.store.list_tags()][:2], [("Home", None), ("Work", "W")])
+
     def test_next_deferred_time_ignores_closed_and_already_visible_tasks(self) -> None:
         visible = self.store.create_task("Visible", created_at=NOW)
         first_future = self.store.create_task("First future", defer_at=NOW + timedelta(minutes=2), created_at=NOW)

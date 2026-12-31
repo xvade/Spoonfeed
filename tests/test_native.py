@@ -11,8 +11,8 @@ import unittest
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtWidgets import QApplication, QDialog, QLabel, QMessageBox, QPushButton, QToolButton, QWidget
-from PySide6.QtCore import QDateTime, QSettings, Qt, QUrl
-from PySide6.QtGui import QPalette, QPixmap
+from PySide6.QtCore import QDateTime, QEvent, QMimeData, QModelIndex, QPoint, QPointF, QSettings, Qt, QUrl
+from PySide6.QtGui import QDragEnterEvent, QDragMoveEvent, QDropEvent, QMouseEvent, QPalette, QPixmap
 from PySide6.QtTest import QTest
 from unittest.mock import patch
 
@@ -21,6 +21,7 @@ from spoonfeed.native import (
     DEFAULT_DATABASE_PATH,
     PROJECT_ROOT,
     TAG_LABEL_MAXIMUM_WIDTH,
+    TASK_DRAG_MIME_TYPE,
     CompletedHistoryWindow,
     ElidedLabel,
     SpoonfeedWindow,
@@ -681,6 +682,60 @@ class NativeWindowTests(unittest.TestCase):
             self.assertIsNone(window.tag_filter)
             self.assertEqual(len(titles()), 3)
 
+    def test_tags_are_dragged_into_order_in_the_tags_dialog(self) -> None:
+        with TemporaryDirectory() as directory:
+            window = SpoonfeedWindow(Path(directory) / "tasks.db")
+            self.addCleanup(window.close)
+            for name in ("Work", "Home", "Garden"):
+                window.store.create_tag(name)
+            window.store.set_tag_hotkey(window.store.list_tags()[2].id, "w")
+            dialog = TagsDialog(window, window.store, {None, window.store.list_tags()[0].id})
+            dialog.show()
+            self.addCleanup(dialog.close)
+
+            def listed() -> list[str]:
+                return [dialog.tag_list.item(index).text() for index in range(dialog.tag_list.count())]
+
+            def stored() -> list[str]:
+                return [tag.name for tag in window.store.list_tags()]
+
+            def drag(from_row: int, to_row: int) -> None:
+                # What the list does when a row is dropped between two others.
+                self.assertTrue(dialog.tag_list.model().moveRow(QModelIndex(), from_row, QModelIndex(), to_row))
+                QApplication.processEvents()
+
+            self.assertEqual(listed(), ["Untagged", "Garden", "Home", "Work   [W]"])
+            # Tags land between rows, never on one, and "Untagged" stays put.
+            for index in range(dialog.tag_list.count()):
+                flags = dialog.tag_list.item(index).flags()
+                self.assertFalse(flags & Qt.ItemFlag.ItemIsDropEnabled)
+                self.assertEqual(bool(flags & Qt.ItemFlag.ItemIsDragEnabled), index != 0)
+
+            drag(3, 1)
+            self.assertEqual(listed(), ["Untagged", "Work   [W]", "Garden", "Home"])
+            self.assertEqual(stored(), ["Work", "Garden", "Home"])
+            # Dropped above "Untagged", a tag becomes the first after it.
+            drag(3, 0)
+            self.assertEqual(listed(), ["Untagged", "Home", "Work   [W]", "Garden"])
+            self.assertEqual(stored(), ["Home", "Work", "Garden"])
+            # Ticks, hotkeys and the choice of shown tags travel with the rows.
+            self.assertEqual(dialog.shown_tag_ids(), {None, window.store.list_tags()[2].id})
+            dialog.tag_list.setCurrentRow(2)
+            self.assertEqual(dialog.hotkey_input.text(), "W")
+
+            # The order is the one used everywhere tags are listed.
+            dialog.close()
+            window.store.create_task("Tagged")
+            window.tag_filter = None
+            window.refresh()
+            menu = self._visible_rows(window)[0].findChild(QToolButton, "task-tag").menu()
+            self.assertEqual([action.text() for action in menu.actions()[:4]], ["Untagged", "Home", "Work", "Garden"])
+            reopened = TagsDialog(window, window.store)
+            self.assertEqual(
+                [reopened.tag_list.item(index).text() for index in range(reopened.tag_list.count())],
+                ["Untagged", "Home", "Work   [W]", "Garden"],
+            )
+
     def test_long_tag_names_do_not_bring_back_sideways_scrolling(self) -> None:
         with TemporaryDirectory() as directory:
             window = SpoonfeedWindow(Path(directory) / "tasks.db")
@@ -1130,6 +1185,213 @@ class NativeWindowTests(unittest.TestCase):
             for row in self._visible_rows(window):
                 for button in row.findChildren(QPushButton):
                     self.assertGreaterEqual(button.width(), button.sizeHint().width())
+
+    def _shown_window_with_tasks(self, directory: str, titles: list[tuple[str, object]]) -> SpoonfeedWindow:
+        """A visible window whose tasks are ``(title, parent title or None)``, laid out."""
+        window = SpoonfeedWindow(Path(directory) / "tasks.db")
+        self.addCleanup(window.close)
+        created = utc_now() - timedelta(hours=1)
+        ids: dict[object, int] = {}
+        for order, (title, parent) in enumerate(titles):
+            ids[title] = window.store.create_task(
+                title, created_at=created + timedelta(seconds=order), parent_id=ids.get(parent)
+            ).id
+        window.resize(900, 700)
+        window.show()
+        window.refresh()
+        QApplication.processEvents()
+        return window
+
+    def _drag_row(
+        self, window: SpoonfeedWindow, title: str, drop_y: int, mime_type: str = TASK_DRAG_MIME_TYPE
+    ) -> dict[str, object]:
+        """Drag the row with this title by its name and drop it at ``drop_y``.
+
+        The mouse press and movement are real events. The drag itself, which
+        Qt would run until a real mouse button is released, is replaced by
+        one that sends the list the events a drop at ``drop_y`` produces.
+        """
+        seen: dict[str, object] = {}
+        container = window.task_container
+
+        class FakeDrag:
+            def __init__(self, _parent: object) -> None:
+                self.mime_data = QMimeData()
+
+            def setMimeData(self, mime_data: QMimeData) -> None:  # noqa: N802 (Qt naming convention)
+                seen["offered"] = mime_data.hasFormat(TASK_DRAG_MIME_TYPE)
+                self.mime_data = QMimeData()
+                self.mime_data.setData(mime_type, b"")
+
+            def setPixmap(self, pixmap: QPixmap) -> None:  # noqa: N802
+                seen["pixmap_width"] = pixmap.width()
+
+            def setHotSpot(self, _point: QPoint) -> None:  # noqa: N802
+                pass
+
+            def exec(self, action: Qt.DropAction) -> Qt.DropAction:
+                position = QPoint(60, drop_y)
+                arguments = (
+                    Qt.DropAction.MoveAction,
+                    self.mime_data,
+                    Qt.MouseButton.LeftButton,
+                    Qt.KeyboardModifier.NoModifier,
+                )
+                QApplication.sendEvent(container, QDragEnterEvent(position, *arguments))
+                move = QDragMoveEvent(position, *arguments)
+                QApplication.sendEvent(container, move)
+                seen["move_accepted"] = move.isAccepted()
+                seen["line_shown"] = window.drop_line.isVisible()
+                seen["line_y"] = window.drop_line.geometry().top()
+                seen["line_left"] = window.drop_line.geometry().left()
+                # A refresh asked for in the middle of the drag has to wait.
+                rows_before = window._task_rows()
+                window.refresh()
+                seen["rows_kept_during_drag"] = window._task_rows() == rows_before
+                if move.isAccepted():
+                    QApplication.sendEvent(container, QDropEvent(QPointF(position), *arguments))
+                return action
+
+        row = next(row for row in window._task_rows() if row.task.title == title)
+        label = row.findChild(QLabel, "task-title")
+
+        def mouse(kind: QEvent.Type, at: QPoint, button: Qt.MouseButton) -> None:
+            event = QMouseEvent(
+                kind,
+                QPointF(at),
+                QPointF(label.mapToGlobal(at)),
+                button,
+                Qt.MouseButton.LeftButton,
+                Qt.KeyboardModifier.NoModifier,
+            )
+            QApplication.sendEvent(label, event)
+
+        with patch("spoonfeed.native.QDrag", FakeDrag):
+            mouse(QEvent.Type.MouseButtonPress, QPoint(5, 5), Qt.MouseButton.LeftButton)
+            # A wobble of the hand is not a drag yet.
+            mouse(QEvent.Type.MouseMove, QPoint(6, 6), Qt.MouseButton.NoButton)
+            seen["started_early"] = window.dragged_task is not None or "offered" in seen
+            mouse(QEvent.Type.MouseMove, QPoint(5, 60), Qt.MouseButton.NoButton)
+        QApplication.processEvents()
+        return seen
+
+    @staticmethod
+    def _row_tops(window: SpoonfeedWindow) -> dict[str, int]:
+        return {row.task.title: row.geometry().top() for row in window._task_rows()}
+
+    @staticmethod
+    def _row_bottoms(window: SpoonfeedWindow) -> dict[str, int]:
+        return {row.task.title: row.geometry().bottom() for row in window._task_rows()}
+
+    def _listed(self, window: SpoonfeedWindow) -> list[str]:
+        return [("  " * row.task.depth) + row.task.title for row in window._task_rows()]
+
+    def test_dragging_a_task_row_moves_it_among_the_top_level_tasks(self) -> None:
+        with TemporaryDirectory() as directory:
+            window = self._shown_window_with_tasks(directory, [("A", None), ("B", None), ("C", None)])
+            self.assertEqual(self._listed(window), ["A", "B", "C"])
+
+            # Dropped below the last row: A goes to the end.
+            seen = self._drag_row(window, "A", self._row_bottoms(window)["C"] - 2)
+            self.assertEqual(self._listed(window), ["B", "C", "A"])
+            self.assertFalse(seen["started_early"])
+            self.assertTrue(seen["offered"])
+            self.assertTrue(seen["move_accepted"])
+            self.assertTrue(seen["line_shown"])
+            self.assertTrue(seen["rows_kept_during_drag"])
+            self.assertGreater(seen["pixmap_width"], 100)  # The row itself follows the mouse.
+            # Nothing is left over from the drag.
+            self.assertIsNone(window.dragged_task)
+            self.assertFalse(window.drop_line.isVisible())
+
+            # Dropped on the upper half of a row: placed before it. The line
+            # was drawn in the gap just above that row.
+            tops = self._row_tops(window)
+            seen = self._drag_row(window, "A", tops["C"] + 3)
+            self.assertEqual(self._listed(window), ["B", "A", "C"])
+            self.assertTrue(tops["C"] - 8 <= seen["line_y"] < tops["C"])  # type: ignore[operator]
+
+            # Dropped where it already is: nothing changes, and nothing is
+            # added to the undo history.
+            undo_steps = len(window.store._undo_stack)
+            self._drag_row(window, "A", self._row_tops(window)["A"] + 3)
+            self.assertEqual(self._listed(window), ["B", "A", "C"])
+            self.assertEqual(len(window.store._undo_stack), undo_steps)
+
+            # A move is undone like any other change.
+            QTest.keyClick(window, Qt.Key.Key_Z, Qt.KeyboardModifier.ControlModifier)
+            self.assertEqual(self._listed(window), ["B", "C", "A"])
+
+    def test_dragging_keeps_a_task_under_its_parent(self) -> None:
+        with TemporaryDirectory() as directory:
+            window = self._shown_window_with_tasks(
+                directory,
+                [("A", None), ("A1", "A"), ("A2", "A"), ("A3", "A"), ("B", None), ("B1", "B"), ("C", None)],
+            )
+            self.assertEqual(self._listed(window), ["A", "  A1", "  A2", "  A3", "B", "  B1", "C"])
+
+            # A subtask dropped far outside its parent goes to the end of its
+            # parent's subtasks, and the line shows that place, indented.
+            bottoms = self._row_bottoms(window)
+            seen = self._drag_row(window, "A1", bottoms["C"] - 2)
+            self.assertEqual(self._listed(window), ["A", "  A2", "  A3", "  A1", "B", "  B1", "C"])
+            self.assertTrue(bottoms["A3"] <= seen["line_y"] <= bottoms["A3"] + 8)  # type: ignore[operator]
+            self.assertGreaterEqual(seen["line_left"], window._task_rows()[0].geometry().left() + 24)  # type: ignore[operator]
+            # ...and dropped above everything, to the start of them.
+            self._drag_row(window, "A1", 0)
+            self.assertEqual(self._listed(window), ["A", "  A1", "  A2", "  A3", "B", "  B1", "C"])
+            self._drag_row(window, "A3", self._row_tops(window)["A2"] + 3)
+            self.assertEqual(self._listed(window), ["A", "  A1", "  A3", "  A2", "B", "  B1", "C"])
+
+            # A parent takes its subtasks along. Dropped among another task's
+            # subtasks, it lands after that task and all of them.
+            self._drag_row(window, "A", self._row_tops(window)["B1"] + 3)
+            self.assertEqual(self._listed(window), ["B", "  B1", "A", "  A1", "  A3", "  A2", "C"])
+            self._drag_row(window, "C", self._row_tops(window)["A3"] + 3)
+            self.assertEqual(self._listed(window), ["B", "  B1", "A", "  A1", "  A3", "  A2", "C"])
+            self._drag_row(window, "C", self._row_tops(window)["A"] + 3)
+            self.assertEqual(self._listed(window), ["B", "  B1", "C", "A", "  A1", "  A3", "  A2"])
+
+            # An only child has nowhere to go: the drop is refused.
+            seen = self._drag_row(window, "B1", self._row_tops(window)["A"] + 3)
+            self.assertFalse(seen["move_accepted"])
+            self.assertFalse(seen["line_shown"])
+            self.assertEqual(self._listed(window), ["B", "  B1", "C", "A", "  A1", "  A3", "  A2"])
+
+    def test_only_open_task_rows_can_be_dragged_and_only_task_rows_dropped(self) -> None:
+        with TemporaryDirectory() as directory:
+            window = self._shown_window_with_tasks(directory, [("A", None), ("B", None), ("Done", None)])
+            done = next(row.task for row in window._task_rows() if row.task.title == "Done")
+            window.store.complete_task(done.id)
+            window.show_recent_input.setChecked(True)
+            window.refresh()
+            QApplication.processEvents()
+            self.assertEqual(self._listed(window), ["A", "B", "Done"])
+
+            # A closed row does not start a drag at all.
+            seen = self._drag_row(window, "Done", 0)
+            self.assertNotIn("offered", seen)
+            self.assertEqual(self._listed(window), ["A", "B", "Done"])
+            # Open tasks are not placed after closed ones: the end is after B.
+            seen = self._drag_row(window, "A", self._row_bottoms(window)["Done"] - 2)
+            self.assertEqual(self._listed(window), ["B", "A", "Done"])
+            self.assertLess(seen["line_y"], self._row_tops(window)["Done"])  # type: ignore[operator]
+
+            # Something else dragged over the list (text, a file) is refused.
+            seen = self._drag_row(window, "A", 0, mime_type="text/plain")
+            self.assertFalse(seen["move_accepted"])
+            self.assertEqual(self._listed(window), ["B", "A", "Done"])
+
+            # A click or double-click on a row is still not a drag.
+            row = window._task_rows()[0]
+            with patch.object(window, "start_task_drag") as start, patch.object(window, "open_edit") as edit:
+                row.on_start_drag = start
+                row.on_edit = edit
+                label = row.findChild(QLabel, "task-title")
+                QTest.mouseClick(label, Qt.MouseButton.LeftButton)
+                QTest.mouseDClick(label, Qt.MouseButton.LeftButton)
+            start.assert_not_called()
+            edit.assert_called_once()
 
     def test_long_task_names_are_cut_short_instead_of_scrolling_sideways(self) -> None:
         with TemporaryDirectory() as directory:
