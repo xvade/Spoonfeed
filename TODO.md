@@ -220,3 +220,13 @@ Known follow-ups found while reading the code, none of them started:
 - The native window uses a one-shot timer for the earliest deferred active task
   so it refreshes when that task becomes eligible to display. This replaces the
   former polling cadence, which could leave a task hidden for nearly a minute.
+
+## Continuous integration
+
+- `.github/workflows/tests.yml` runs the unittest suite with Qt's offscreen
+  platform on `macos-26` and `ubuntu-latest` for every pull request and every
+  push to `main`. Its Linux job installs the few system libraries PySide6's
+  wheels link against; add to that list if a new Qt module fails to import
+  there.
+- The workflow uses Python 3.14. PySide6 6.11 supports 3.10 to 3.14, so widen
+  the matrix if an older interpreter has to keep working.
