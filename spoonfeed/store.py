@@ -1,8 +1,8 @@
-"""SQLite persistence for Spoonfeed's currently implemented task features.
+"""SQLite persistence and task rules for Spoonfeed.
 
-The UI deliberately talks only to :class:`TaskStore`.  That keeps database
-rules testable and gives future work (repeating tasks, subtasks, undo) one
-place to extend the data model.
+The UI deliberately talks only to :class:`TaskStore`.  That keeps the rules for
+visibility, repeating tasks, subtasks, predecessors, due dates and undo
+testable without Qt, and gives later work one place to extend the data model.
 """
 
 from __future__ import annotations
@@ -37,7 +37,7 @@ def from_storage(value: Optional[str]) -> Optional[datetime]:
 
 @dataclass(frozen=True)
 class Task:
-    """A persisted task; completed and deleted tasks remain available for future views."""
+    """A persisted task; completed and deleted tasks are kept for the history views."""
 
     id: int
     title: str
