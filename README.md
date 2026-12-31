@@ -118,6 +118,13 @@ Run the test suite with:
 .venv/bin/python -m unittest discover -s tests -v
 ```
 
+The window tests select Qt's `offscreen` platform themselves, so the suite also
+runs on a machine without a display.
+
+GitHub Actions runs the same command on macOS and Linux for every pull request
+and every push to `main`; the workflow is
+[`.github/workflows/tests.yml`](.github/workflows/tests.yml).
+
 The storage boundary is in `spoonfeed/store.py`; `spoonfeed/native.py` owns the
 Qt widgets and should be extended instead of issuing SQLite statements from an
 interface directly. See [`TODO.md`](TODO.md) for follow-up and maintenance notes.
