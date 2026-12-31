@@ -682,6 +682,86 @@ class TaskStoreTests(unittest.TestCase):
         self.assertEqual({untagged.tag_id, work_task.tag_id, home_task.tag_id, due_later.tag_id, due_now.tag_id},
                          {None, work.id, home.id})
 
+    def test_tag_filter_hides_the_subtasks_of_a_hidden_task(self) -> None:
+        work = self.store.create_tag("Work")
+        home = self.store.create_tag("Home")
+        minute = timedelta(minutes=1)
+        created = NOW - timedelta(days=1)
+
+        def add(title: str, order: int, tag: Optional[Tag], parent: object = None, **more: object) -> int:
+            return self.store.create_task(
+                title,
+                created_at=created + order * minute,
+                tag_id=tag.id if tag is not None else None,
+                parent_id=parent,  # type: ignore[arg-type]
+                **more,  # type: ignore[arg-type]
+            ).id
+
+        kitchen = add("Kitchen", 0, home)
+        add("Kitchen: paint", 1, work, kitchen)
+        tiles = add("Kitchen: tiles", 2, home, kitchen)
+        add("Kitchen: tiles: grout", 3, work, tiles)
+        invoice = add("Kitchen: pay invoice", 4, home, kitchen, due_at=NOW)
+        add("Kitchen: pay invoice: find it", 5, work, invoice)
+        add("Kitchen: pay invoice: file it", 6, home, invoice)
+        report = add("Report", 7, work)
+        add("Report: draft", 8, work, report)
+        add("Report: buy coffee", 9, home, report)
+        closed = add("Kitchen: measured", 10, work, kitchen)
+        self.store.complete_task(closed, NOW)
+
+        def shown(tag_ids: object, **more: object) -> list[tuple[str, int]]:
+            listed = self.store.list_visible(NOW, tag_ids=tag_ids, recent_closed_since=created, **more)  # type: ignore[arg-type]
+            return [(task.title, task.depth) for task in listed]
+
+        # No filter: everything, nested as usual.
+        self.assertEqual(len(shown(None)), 11)
+        self.assertEqual(shown(None)[:2], [("Kitchen", 0), ("Kitchen: paint", 1)])
+        # Showing Work hides Kitchen (Home), and with it every subtask below
+        # it, the Work ones and the closed one included. The invoice is due,
+        # so it stays, at the margin now that its parent is gone, and its own
+        # subtasks are judged by their own tags again.
+        self.assertEqual(
+            shown({work.id}),
+            [
+                ("Kitchen: pay invoice", 0),
+                ("Kitchen: pay invoice: find it", 1),
+                ("Report", 0),
+                ("Report: draft", 1),
+            ],
+        )
+        # Showing Home: a subtask with another tag is hidden by its own tag,
+        # and nothing below a hidden subtask is shown.
+        self.assertEqual(
+            shown({home.id}),
+            [
+                ("Kitchen", 0),
+                ("Kitchen: tiles", 1),
+                ("Kitchen: pay invoice", 1),
+                ("Kitchen: pay invoice: file it", 2),
+            ],
+        )
+        # Nothing shown at all: only what is due.
+        self.assertEqual(shown(set()), [("Kitchen: pay invoice", 0)])
+        # The energy filter still works alongside.
+        self.assertEqual(shown({work.id}, low_energy=True), [])
+        self.assertEqual(len(shown({work.id}, low_energy=False)), 4)
+
+        # A parent that is due is shown, so its subtasks are not hidden with it.
+        self.store.update_task(kitchen, "Kitchen", "", created, due_at=NOW)
+        self.assertEqual(
+            shown({work.id}),
+            [
+                ("Kitchen", 0),
+                ("Kitchen: paint", 1),
+                ("Kitchen: pay invoice", 1),
+                ("Kitchen: pay invoice: find it", 2),
+                ("Report", 0),
+                ("Report: draft", 1),
+                ("Kitchen: measured", 0),
+            ],
+        )
+
     def test_next_deferred_time_ignores_closed_and_already_visible_tasks(self) -> None:
         visible = self.store.create_task("Visible", created_at=NOW)
         first_future = self.store.create_task("First future", defer_at=NOW + timedelta(minutes=2), created_at=NOW)

@@ -4,6 +4,18 @@
 
 Newest first at the top, then roughly in the order the features were added.
 
+- The tag filter now hides the subtasks of a task it hides, as xvade asked on
+  2026-12-31. Before, each task was judged by its own tag alone, so a subtask
+  with a shown tag stayed behind, indented under nothing.
+  - `TaskStore._apply_tag_filter`: a task is hidden when its own tag is not
+    shown or its parent is hidden by the filter. This applies to recently
+    closed tasks as well.
+  - A due task is still never hidden. If its parent is hidden, its `depth` is
+    reduced so that it is listed at the left margin (its own subtasks follow
+    it); otherwise the row would be drawn as a subtask of the unrelated task
+    above it. Its subtasks are judged by their own tags again.
+  - A parent's "N hidden subtask(s)" line still counts only subtasks hidden
+    by deferral or a predecessor, not ones hidden by the tag filter.
 - Added tag hotkeys, as xvade asked on 2026-12-31: each tag can be given a
   key that switches the task list to a filter of that tag alone.
   - Stored in the database, so they travel with it: column `tags.hotkey`
@@ -201,7 +213,16 @@ Every feature from `PROMPT.md` is implemented. Keep future work focused on UX
 polish, migrations, and expanded test scenarios rather than changing the
 established task rules.
 
-Everything xvade requested on 2026-12-31 is done; see the top of this file.
+Requested by xvade on 2026-12-31 and not started yet:
+
+- [ ] Drag to reorder: "let me drag tasks and tags around to reorder them in
+  their respective editors". Tasks in the main task list and tags in the tag
+  list (`TagsDialog`). Today tasks are ordered by creation time
+  (`TaskStore._order_visible_tasks`) and tags alphabetically
+  (`TaskStore.list_tags`), so both need a stored position.
+
+Everything else xvade requested on 2026-12-31 is done; see the top of this
+file.
 
 Known follow-ups found while reading the code, none of them started:
 

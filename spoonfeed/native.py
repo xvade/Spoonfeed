@@ -413,7 +413,8 @@ class TagsDialog(QDialog):
 
         layout = QVBoxLayout(self)
         explanation = QLabel(
-            "Checked tags are shown in the task list. A task that is due is shown whatever its tag. "
+            "Checked tags are shown in the task list. Hiding a task hides its subtasks too. "
+            "A task that is due is shown whatever its tag. "
             "Give a tag a hotkey to switch the task list to that tag alone with one key press."
         )
         explanation.setWordWrap(True)

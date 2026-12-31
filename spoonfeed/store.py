@@ -496,8 +496,11 @@ class TaskStore:
 
         ``tag_ids`` is the set of tags to show, with ``None`` in it standing
         for untagged tasks; leaving the argument out shows every tag. A task
-        whose tag is not in the set is hidden unless it is still open and its
-        due date has arrived, because nothing may hide a task that is due.
+        whose tag is not in the set is hidden, and so are its subtasks at
+        every level, whatever their own tags. The exception is a task that is
+        still open and whose due date has arrived: nothing may hide a task
+        that is due, so it is shown, and its subtasks are again judged by
+        their own tags. See ``_apply_tag_filter``.
         """
         point_in_time = now or utc_now()
         stamp = to_storage(point_in_time)
@@ -582,17 +585,71 @@ class TaskStore:
                             tag_id=row["occurrence_tag_id"] if row["occurrence_is_tagged"] else series.tag_id,
                         )
                     )
+        # The tag filter goes first: it works out nesting depths from the
+        # parents it finds in the list, before the energy filter thins it.
+        if tag_ids is not None:
+            visible = self._apply_tag_filter(visible, set(tag_ids), point_in_time)
         if low_energy is not None:
             visible = [task for task in visible if task.low_energy is low_energy]
-        if tag_ids is not None:
-            shown_tags = set(tag_ids)
-            visible = [
-                task
-                for task in visible
-                if task.tag_id in shown_tags
-                or (task.is_active and task.due_at is not None and task.due_at <= point_in_time)
-            ]
         return self._with_daily_stars(visible)
+
+    def _apply_tag_filter(
+        self, visible: list[Task], shown_tags: set[Optional[int]], point_in_time: datetime
+    ) -> list[Task]:
+        """Drop the tasks the tag filter hides from an ordered task list.
+
+        A task is hidden by the filter when its own tag is not shown, or when
+        its parent is hidden by the filter. A task that is due is never
+        hidden. A due task left without its parent is moved out to the left
+        margin, with its own subtasks under it, so that it is not drawn as a
+        subtask of whichever unrelated task happens to be listed above it.
+        """
+
+        def is_due(completed_at: object, deleted_at: object, due_at: Optional[datetime]) -> bool:
+            # Only an open task can be late.
+            return completed_at is None and deleted_at is None and due_at is not None and due_at <= point_in_time
+
+        # Parents are looked up in the table rather than in ``visible``: the
+        # parent of a recently closed task is not always in the list.
+        records = {
+            row["id"]: row
+            for row in self.connection.execute(
+                "SELECT id, parent_id, tag_id, due_at, completed_at, deleted_at FROM tasks"
+            )
+        }
+        hidden_by_id: dict[int, bool] = {}
+
+        def is_hidden(task_id: int) -> bool:
+            """Whether the filter hides this task (not one occurrence of it)."""
+            if task_id not in hidden_by_id:
+                record = records[task_id]
+                if is_due(record["completed_at"], record["deleted_at"], from_storage(record["due_at"])):
+                    hidden_by_id[task_id] = False
+                elif record["tag_id"] not in shown_tags:
+                    hidden_by_id[task_id] = True
+                else:
+                    parent_id = record["parent_id"]
+                    hidden_by_id[task_id] = parent_id is not None and is_hidden(parent_id)
+            return hidden_by_id[task_id]
+
+        kept: list[Task] = []
+        # How far each kept task moved left, which its subtasks then follow.
+        # Parents come before their subtasks in the list.
+        moved_left: dict[int, int] = {}
+        for task in visible:
+            parent_hidden = task.parent_id is not None and is_hidden(task.parent_id)
+            if is_due(task.completed_at, task.deleted_at, task.due_at):
+                shift = task.depth if parent_hidden else moved_left.get(task.parent_id, 0)  # type: ignore[arg-type]
+            elif task.tag_id not in shown_tags or parent_hidden:
+                # ``task.tag_id`` rather than the table: an occurrence of a
+                # repeating series carries its own tag.
+                continue
+            else:
+                shift = moved_left.get(task.parent_id, 0)  # type: ignore[arg-type]
+            if task.occurrence_at is None:
+                moved_left[task.id] = shift
+            kept.append(replace(task, depth=task.depth - shift) if shift else task)
+        return kept
 
     def toggle_star(
         self, task_id: int, *, occurrence_at: Optional[datetime] = None, on_date: Optional[date] = None
