@@ -9,13 +9,21 @@ import unittest
 # Must be selected before Qt creates its single QApplication instance.
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtWidgets import QApplication, QDialog, QLabel, QPushButton, QToolButton
-from PySide6.QtCore import QDateTime, Qt
+from PySide6.QtWidgets import QApplication, QDialog, QLabel, QPushButton, QToolButton, QWidget
+from PySide6.QtCore import QDateTime, Qt, QUrl
 from PySide6.QtGui import QPalette, QPixmap
 from PySide6.QtTest import QTest
 from unittest.mock import patch
 
-from spoonfeed.native import TaskDialog, TaskRow, SpoonfeedWindow, next_local_midnight, previous_local_midnight
+from spoonfeed.native import (
+    PROJECT_ROOT,
+    CompletedHistoryWindow,
+    ElidedLabel,
+    SpoonfeedWindow,
+    TaskDialog,
+    TaskRow,
+    previous_local_midnight,
+)
 from spoonfeed.store import Task, utc_now
 
 
@@ -23,6 +31,29 @@ class NativeWindowTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.application = QApplication.instance() or QApplication([])
+
+    def setUp(self) -> None:
+        # No test listens to the check-off sound. Pointing the window at a
+        # missing file keeps it from opening an audio device and keeps the
+        # decoder's description of hero.m4a out of the test output.
+        silence = patch("spoonfeed.native.CHECK_OFF_SOUND_PATH", Path("no-sound-in-tests.m4a"))
+        silence.start()
+        self.addCleanup(silence.stop)
+
+    def test_check_off_sound_is_prepared_only_when_its_file_exists(self) -> None:
+        with TemporaryDirectory() as directory:
+            silent = SpoonfeedWindow(Path(directory) / "silent.db")
+            self.addCleanup(silent.close)
+            self.assertIsNone(silent.check_off_player)
+            silent.play_check_off_sound()  # Must be harmless without a player.
+
+            with patch("spoonfeed.native.CHECK_OFF_SOUND_PATH", PROJECT_ROOT / "hero.m4a"):
+                audible = SpoonfeedWindow(Path(directory) / "audible.db")
+            self.addCleanup(audible.close)
+            self.assertIsNotNone(audible.check_off_player)
+            # Drop the source again so the file is not decoded once a later
+            # test lets the event loop run.
+            audible.check_off_player.setSource(QUrl())
 
     def test_window_shows_visible_task_rows(self) -> None:
         with TemporaryDirectory() as directory:
@@ -196,6 +227,13 @@ class NativeWindowTests(unittest.TestCase):
             if isinstance(row := window.task_layout.itemAt(index).widget(), TaskRow)
         ]
 
+    def _row_button(self, window: SpoonfeedWindow, task_id: int, object_name: str) -> QPushButton:
+        """Find one of a visible task row's buttons by its object name."""
+        row = next(row for row in self._visible_rows(window) if row.task.id == task_id)
+        button = row.findChild(QPushButton, object_name)
+        self.assertIsNotNone(button)
+        return button
+
     def test_window_arms_refresh_for_a_deferred_task(self) -> None:
         with TemporaryDirectory() as directory:
             window = SpoonfeedWindow(Path(directory) / "tasks.db")
@@ -218,75 +256,51 @@ class NativeWindowTests(unittest.TestCase):
             self.assertEqual(window.task_layout.count(), 1)
             window.close()
 
-    def test_defer_actions_use_the_fixed_view_as_of_time(self) -> None:
+    def test_rescheduled_overdue_task_can_be_deferred_from_the_dialog(self) -> None:
+        """Exercise the full edit-then-defer flow with a closed child's old due date."""
         with TemporaryDirectory() as directory:
+            now = utc_now().replace(microsecond=0)
             window = SpoonfeedWindow(Path(directory) / "tasks.db")
-            window.viewing_now = False
-            window.as_of_input.setDateTime(QDateTime(2025, 2, 3, 14, 30, 0))
-            view_time = window._view_as_of_time()
+            self.addCleanup(window.close)
+            old_due = now - timedelta(days=1)
+            task = window.store.create_task(
+                "Reschedule me", created_at=now - timedelta(days=2), due_at=old_due,
+            )
+            child = window.store.create_task(
+                "Finished child", parent_id=task.id,
+                created_at=task.created_at, due_at=old_due,
+            )
+            window.store.complete_task(child.id, old_due - timedelta(hours=1))
+            dialog = TaskDialog(window, task)
+            new_due = now + timedelta(days=1)
+            dialog.due_input.setDateTime(QDateTime.fromSecsSinceEpoch(int(new_due.timestamp())))
+            with (
+                patch("spoonfeed.native.TaskDialog", return_value=dialog),
+                patch.object(dialog, "exec", return_value=QDialog.DialogCode.Accepted),
+                patch("spoonfeed.native.QMessageBox.warning") as warning,
+            ):
+                window.open_edit(task)
+                warning.assert_not_called()
+            self.assertEqual(window.store.get_task(task.id).due_at, new_due)
 
-            hourly = window.store.create_task("One hour")
-            window.defer_task(hourly)
-            self.assertEqual(window.store.get_task(hourly.id).defer_at, view_time + timedelta(hours=1))
+            until = now + timedelta(hours=1)
+            dialog = TaskDialog(window, window.store.get_task(task.id))
+            dialog.defer_input.setDateTime(QDateTime.fromSecsSinceEpoch(int(until.timestamp())))
+            with (
+                patch("spoonfeed.native.TaskDialog", return_value=dialog),
+                patch.object(dialog, "exec", return_value=QDialog.DialogCode.Accepted),
+                patch("spoonfeed.native.QMessageBox.warning") as warning,
+            ):
+                window.open_edit(window.store.get_task(task.id))
+                warning.assert_not_called()
 
-            midnight = window.store.create_task("Next midnight")
-            window.shift_held = True
-            window.defer_task(midnight)
-            self.assertEqual(window.store.get_task(midnight.id).defer_at, next_local_midnight(view_time))
+            deferred = window.store.get_task(task.id)
+            self.assertEqual(deferred.defer_at, until)
+            self.assertEqual(deferred.due_at, new_due)
+            self.assertNotIn(task.id, [row.task.id for row in self._visible_rows(window)])
             window.close()
 
-    def test_rescheduled_overdue_task_can_be_deferred_from_button_or_dialog(self) -> None:
-        """Exercise the full edit-then-defer flow with a closed child's old due date."""
-        for method in ("button", "dialog"):
-            with self.subTest(method=method), TemporaryDirectory() as directory:
-                now = utc_now().replace(microsecond=0)
-                window = SpoonfeedWindow(Path(directory) / "tasks.db")
-                self.addCleanup(window.close)
-                old_due = now - timedelta(days=1)
-                task = window.store.create_task(
-                    "Reschedule me", created_at=now - timedelta(days=2), due_at=old_due,
-                )
-                child = window.store.create_task(
-                    "Finished child", parent_id=task.id,
-                    created_at=task.created_at, due_at=old_due,
-                )
-                window.store.complete_task(child.id, old_due - timedelta(hours=1))
-                dialog = TaskDialog(window, task)
-                new_due = now + timedelta(days=1)
-                dialog.due_input.setDateTime(QDateTime.fromSecsSinceEpoch(int(new_due.timestamp())))
-                with (
-                    patch("spoonfeed.native.TaskDialog", return_value=dialog),
-                    patch.object(dialog, "exec", return_value=QDialog.DialogCode.Accepted),
-                    patch("spoonfeed.native.QMessageBox.warning") as warning,
-                ):
-                    window.open_edit(task)
-                    warning.assert_not_called()
-                self.assertEqual(window.store.get_task(task.id).due_at, new_due)
-
-                until = now + timedelta(hours=1)
-                if method == "button":
-                    row = next(row for row in self._visible_rows(window) if row.task.id == task.id)
-                    button = next(button for button in row.findChildren(QPushButton) if button.text() == "+1 hour")
-                    with patch("spoonfeed.native.utc_now", return_value=now):
-                        button.click()
-                else:
-                    dialog = TaskDialog(window, window.store.get_task(task.id))
-                    dialog.defer_input.setDateTime(QDateTime.fromSecsSinceEpoch(int(until.timestamp())))
-                    with (
-                        patch("spoonfeed.native.TaskDialog", return_value=dialog),
-                        patch.object(dialog, "exec", return_value=QDialog.DialogCode.Accepted),
-                        patch("spoonfeed.native.QMessageBox.warning") as warning,
-                    ):
-                        window.open_edit(window.store.get_task(task.id))
-                        warning.assert_not_called()
-
-                deferred = window.store.get_task(task.id)
-                self.assertEqual(deferred.defer_at, until)
-                self.assertEqual(deferred.due_at, new_due)
-                self.assertNotIn(task.id, [row.task.id for row in self._visible_rows(window)])
-                window.close()
-
-    def test_defer_button_explains_an_active_related_deadline(self) -> None:
+    def test_dialog_explains_a_defer_blocked_by_an_active_related_deadline(self) -> None:
         with TemporaryDirectory() as directory:
             window = SpoonfeedWindow(Path(directory) / "tasks.db")
             self.addCleanup(window.close)
@@ -295,17 +309,259 @@ class NativeWindowTests(unittest.TestCase):
                 "Active child", parent_id=task.id, due_at=utc_now() + timedelta(minutes=30),
             )
             window.refresh()
-            row = next(row for row in self._visible_rows(window) if row.task.id == task.id)
-            button = next(button for button in row.findChildren(QPushButton) if button.text() == "+1 hour")
+            dialog = TaskDialog(window, task)
+            dialog.defer_input.setDateTime(QDateTime.currentDateTime().addSecs(3_600))
 
-            with patch("spoonfeed.native.QMessageBox.warning") as warning:
-                button.click()
+            with (
+                patch("spoonfeed.native.TaskDialog", return_value=dialog),
+                patch.object(dialog, "exec", return_value=QDialog.DialogCode.Accepted),
+                patch("spoonfeed.native.QMessageBox.warning") as warning,
+            ):
+                window.open_edit(task)
 
             warning.assert_called_once_with(
-                window, "Could not defer task", "Cannot defer a task until or past an affected due date",
+                window, "Could not save task", "Cannot defer a task until or past an affected due date",
             )
             self.assertEqual(window.store.get_task(task.id), task)
             window.close()
+
+    def test_rows_no_longer_offer_defer_buttons(self) -> None:
+        with TemporaryDirectory() as directory:
+            window = SpoonfeedWindow(Path(directory) / "tasks.db")
+            self.addCleanup(window.close)
+            now = utc_now()
+            window.store.create_task("Plain")
+            window.store.create_task(
+                "Recurring", repeat_interval_seconds=3_600, repeat_start_at=now - timedelta(minutes=5),
+                created_at=now - timedelta(hours=1),
+            )
+            labels = set()
+            for shift_held in (False, True):
+                window.shift_held = shift_held
+                window.refresh()
+                labels.update(
+                    button.text() for row in self._visible_rows(window) for button in row.findChildren(QPushButton)
+                )
+
+            self.assertEqual(
+                labels,
+                {"Complete", "Delete", "Delete occurrence", "Already done", "Won't do", "Add subtask", "Add successor"},
+            )
+
+    def test_already_done_checks_off_quietly_and_records_the_button(self) -> None:
+        with TemporaryDirectory() as directory:
+            window = SpoonfeedWindow(Path(directory) / "tasks.db")
+            self.addCleanup(window.close)
+            quiet = window.store.create_task("Did it yesterday")
+            loud = window.store.create_task("Doing it now")
+            window.refresh()
+
+            with patch.object(window, "play_check_off_sound") as sound:
+                self._row_button(window, quiet.id, "task-dismiss").click()
+                sound.assert_not_called()
+                # No check-off sound also means no calming-image offer.
+                self.assertIsNone(window.last_check_off_at)
+                self._row_button(window, loud.id, "task-close").click()
+                sound.assert_called_once_with()
+
+            closed_quietly = window.store.get_task(quiet.id)
+            self.assertIsNotNone(closed_quietly.completed_at)
+            self.assertIsNone(closed_quietly.deleted_at)
+            self.assertTrue(closed_quietly.already_done)
+            self.assertFalse(window.store.get_task(loud.id).already_done)
+            self.assertEqual(self._visible_rows(window), [])
+            # Both count as checked off in the history window.
+            history = window.store.list_completed_since(previous_local_midnight())
+            self.assertEqual({task.id for task in history}, {quiet.id, loud.id})
+
+    def test_wont_do_closes_like_delete_and_is_labelled_in_recently_closed(self) -> None:
+        with TemporaryDirectory() as directory:
+            window = SpoonfeedWindow(Path(directory) / "tasks.db")
+            self.addCleanup(window.close)
+            skipped = window.store.create_task("Skip this")
+            waiting = window.store.create_task("Waits for the skipped task", predecessor_id=skipped.id)
+            removed = window.store.create_task("Remove this")
+            window.shift_held = True
+            window.refresh()
+            self.assertEqual(self._row_button(window, skipped.id, "task-dismiss").text(), "Won't do")
+
+            with patch.object(window, "play_check_off_sound") as sound:
+                self._row_button(window, skipped.id, "task-dismiss").click()
+                self._row_button(window, removed.id, "task-close").click()
+                sound.assert_not_called()
+
+            stored = window.store.get_task(skipped.id)
+            self.assertTrue(stored.wont_do)
+            self.assertIsNotNone(stored.deleted_at)
+            self.assertIsNone(stored.completed_at)
+            self.assertFalse(window.store.get_task(removed.id).wont_do)
+            # Like a deletion, it releases the task that was waiting on it and
+            # stays out of the checked-off history.
+            self.assertEqual([row.task.id for row in self._visible_rows(window)], [waiting.id])
+            self.assertEqual(window.store.list_completed_since(previous_local_midnight()), [])
+
+            window.shift_held = False
+            window.show_recent_input.setChecked(True)
+            statuses = {
+                row.task.id: row.findChild(QLabel, "task-status").text()
+                for row in self._visible_rows(window)
+                if not row.task.is_active
+            }
+            self.assertEqual(statuses, {skipped.id: "won't do", removed.id: "deleted"})
+
+    def test_already_done_and_wont_do_act_on_one_repeating_occurrence(self) -> None:
+        with TemporaryDirectory() as directory:
+            window = SpoonfeedWindow(Path(directory) / "tasks.db")
+            self.addCleanup(window.close)
+            now = utc_now()
+            start = now - timedelta(hours=2, minutes=5)
+            series = window.store.create_task(
+                "Recurring", repeat_interval_seconds=3_600, repeat_start_at=start, created_at=start,
+            )
+            window.refresh()
+
+            self._row_button(window, series.id, "task-dismiss").click()
+            window.shift_held = True
+            window.refresh()
+            self._row_button(window, series.id, "task-dismiss").click()
+            window.shift_held = False
+            window.refresh()
+
+            self.assertTrue(window.store.get_task(series.id).is_active)
+            self.assertEqual(
+                [row.task.occurrence_at for row in self._visible_rows(window)], [start + timedelta(hours=2)]
+            )
+            done = window.store.list_completed_since(start)
+            self.assertEqual([(task.occurrence_at, task.already_done) for task in done], [(start, True)])
+            closed = [
+                task
+                for task in window.store.list_visible(utc_now(), recent_closed_since=start)
+                if not task.is_active
+            ]
+            self.assertEqual(
+                [(task.occurrence_at, task.wont_do) for task in closed], [(start + timedelta(hours=1), True)]
+            )
+
+    def test_closing_a_parent_with_open_subtasks_is_explained(self) -> None:
+        with TemporaryDirectory() as directory:
+            window = SpoonfeedWindow(Path(directory) / "tasks.db")
+            self.addCleanup(window.close)
+            parent = window.store.create_task("Parent")
+            window.store.create_task("Open child", parent_id=parent.id)
+            window.refresh()
+
+            for button_name in ("task-close", "task-dismiss"):
+                with patch("spoonfeed.native.QMessageBox.warning") as warning:
+                    self._row_button(window, parent.id, button_name).click()
+                warning.assert_called_once_with(
+                    window, "Could not close task", "A parent cannot be closed until all subtasks are closed",
+                )
+            self.assertTrue(window.store.get_task(parent.id).is_active)
+
+    def test_row_buttons_keep_their_size_and_place_when_shift_is_held(self) -> None:
+        with TemporaryDirectory() as directory:
+            window = SpoonfeedWindow(Path(directory) / "tasks.db")
+            self.addCleanup(window.close)
+            now = utc_now()
+            window.store.create_task("Plain")
+            window.store.create_task(
+                "Recurring", repeat_interval_seconds=3_600, repeat_start_at=now - timedelta(minutes=5),
+                created_at=now - timedelta(hours=1),
+            )
+            window.resize(1_000, 500)
+            window.show()
+
+            def button_geometry() -> list[tuple[str, int, int]]:
+                window.refresh()
+                QApplication.processEvents()
+                return [
+                    (button.objectName(), button.x(), button.width())
+                    for row in self._visible_rows(window)
+                    for button in row.findChildren(QPushButton)
+                ]
+
+            window.shift_held = False
+            without_shift = button_geometry()
+            window.shift_held = True
+            with_shift = button_geometry()
+
+            self.assertEqual(len(without_shift), 5)
+            self.assertEqual(without_shift, with_shift)
+            # Fixed widths are only correct if neither label is cut off.
+            for row in self._visible_rows(window):
+                for button in row.findChildren(QPushButton):
+                    self.assertGreaterEqual(button.width(), button.sizeHint().width())
+
+    def test_long_task_names_are_cut_short_instead_of_scrolling_sideways(self) -> None:
+        with TemporaryDirectory() as directory:
+            window = SpoonfeedWindow(Path(directory) / "tasks.db")
+            self.addCleanup(window.close)
+            long_name = "A task name that goes on and on " * 40
+            first = window.store.create_task(long_name)
+            window.store.create_task("Short", predecessor_id=first.id)
+            child = window.store.create_task(long_name + "child", parent_id=first.id, notes="Has notes")
+            window.store.complete_task(child.id)
+            window.show_successors_input.setChecked(True)
+            window.show_recent_input.setChecked(True)
+            window.resize(window.minimumSizeHint().expandedTo(window.minimumSize()))
+            window.show()
+            QApplication.processEvents()
+
+            viewport_width = window.task_scroll.viewport().width()
+            self.assertEqual(window.task_scroll.horizontalScrollBar().maximum(), 0)
+            self.assertEqual(window.task_container.width(), viewport_width)
+            rows = self._visible_rows(window)
+            self.assertEqual(len(rows), 3)
+            for row in rows:
+                self.assertLessEqual(row.width(), viewport_width)
+                # Nothing in the row is pushed out past its right edge.
+                for child_widget in row.findChildren(QWidget):
+                    self.assertLessEqual(child_widget.geometry().right(), row.width())
+            title = rows[0].findChild(ElidedLabel, "task-title")
+            self.assertEqual(title.text(), long_name.strip())
+            self.assertEqual(title.toolTip(), long_name.strip())
+            self.assertLess(title.width(), title.sizeHint().width())
+            shown = title.fontMetrics().elidedText(title.text(), Qt.TextElideMode.ElideRight, title.contentsRect().width())
+            self.assertTrue(shown.endswith("…"))
+            # The buttons keep their full width; only text gives way.
+            for button in rows[0].findChildren(QPushButton):
+                self.assertGreaterEqual(button.width(), button.sizeHint().width())
+
+    def test_deep_nesting_cannot_make_the_list_scroll_sideways(self) -> None:
+        with TemporaryDirectory() as directory:
+            window = SpoonfeedWindow(Path(directory) / "tasks.db")
+            self.addCleanup(window.close)
+            # Each level indents its row further, until a row needs more room
+            # than the window has. The list must still not gain a sideways
+            # scroll range; the deepest rows are cut off at the right instead.
+            parent_id = None
+            for level in range(60):
+                parent_id = window.store.create_task(f"Level {level}", parent_id=parent_id).id
+            window.refresh()
+            window.resize(window.minimumSizeHint().expandedTo(window.minimumSize()))
+            window.show()
+            QApplication.processEvents()
+
+            viewport_width = window.task_scroll.viewport().width()
+            deepest = self._visible_rows(window)[-1]
+            self.assertGreater(deepest.minimumSizeHint().width(), viewport_width)
+            self.assertEqual(window.task_scroll.horizontalScrollBar().maximum(), 0)
+            self.assertEqual(window.task_container.width(), viewport_width)
+
+    def test_history_window_cuts_long_names_short_too(self) -> None:
+        with TemporaryDirectory() as directory:
+            window = SpoonfeedWindow(Path(directory) / "tasks.db")
+            self.addCleanup(window.close)
+            task = window.store.create_task("A finished task with a very long name " * 40)
+            window.store.complete_task(task.id)
+            history = CompletedHistoryWindow(window.store)
+            history.resize(600, 320)
+            history.show()
+            QApplication.processEvents()
+
+            self.assertEqual(history.task_scroll.horizontalScrollBar().maximum(), 0)
+            self.assertEqual(history.task_container.width(), history.task_scroll.viewport().width())
+            history.close()
 
     def test_show_successors_marks_both_ends_of_a_dependency(self) -> None:
         with TemporaryDirectory() as directory:
