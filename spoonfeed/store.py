@@ -7,8 +7,9 @@ testable without Qt, and gives later work one place to extend the data model.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta, timezone
+from itertools import chain
 from pathlib import Path
 import sqlite3
 from typing import Optional
@@ -82,6 +83,62 @@ class Task:
         return self.repeat_interval_seconds is not None
 
 
+@dataclass(frozen=True)
+class _OccurrenceRecords:
+    """What is stored about the individual occurrences of one repeating series.
+
+    A series is one ``tasks`` row; an occurrence gets a row of its own only
+    once it is completed, deleted, or given its own display time. Every key is
+    the occurrence's scheduled time exactly as :func:`to_storage` writes it.
+    """
+
+    completed: frozenset[str] = frozenset()
+    # Occurrence key -> when that occurrence was deleted.
+    deleted: dict[str, datetime] = field(default_factory=dict)
+    # Occurrence key -> the display time that replaces its scheduled time.
+    deferred: dict[str, datetime] = field(default_factory=dict)
+
+
+def occurrence_index(start: datetime, interval: timedelta, occurrence_key: str) -> Optional[int]:
+    """Return which occurrence of a schedule a stored key belongs to.
+
+    Occurrence ``n`` of a series is scheduled at ``start + n * interval``. A
+    key that does not sit exactly on that schedule yields ``None``; such rows
+    are left behind when a series' start or interval is edited, and they say
+    nothing about the occurrences of the new schedule.
+    """
+    try:
+        offset = datetime.fromisoformat(occurrence_key) - start
+    except (TypeError, ValueError):
+        return None
+    index, remainder = divmod(offset, interval)
+    if remainder or index < 0:
+        return None
+    # Only the exact text the store writes for this occurrence counts, so a
+    # row is recognized here precisely when a lookup by key would find it.
+    if to_storage(start + interval * index) != occurrence_key:
+        return None
+    return index
+
+
+class _ScheduleIndexes(dict[str, Optional[int]]):
+    """Remembered :func:`occurrence_index` answers for one series schedule.
+
+    The answer for a key depends only on the schedule, never on the database,
+    so remembering it cannot go stale. It spares each list refresh from
+    parsing again every row a long-lived series has accumulated.
+    """
+
+    def __init__(self, start: datetime, interval: timedelta) -> None:
+        super().__init__()
+        self.start = start
+        self.interval = interval
+
+    def __missing__(self, occurrence_key: str) -> Optional[int]:
+        index = self[occurrence_key] = occurrence_index(self.start, self.interval, occurrence_key)
+        return index
+
+
 class TaskStore:
     """Own a SQLite connection and apply the core task lifecycle rules."""
 
@@ -93,6 +150,8 @@ class TaskStore:
         self.connection.row_factory = sqlite3.Row
         self._undo_stack: list[tuple[object, object]] = []
         self._redo_stack: list[tuple[object, object]] = []
+        # Series id -> remembered occurrence indexes for its current schedule.
+        self._schedule_indexes: dict[int, _ScheduleIndexes] = {}
         self.connection.execute("PRAGMA foreign_keys = ON")
         self._create_schema()
 
@@ -833,87 +892,120 @@ class TaskStore:
         if repeat_interval_seconds is not None and repeat_interval_seconds <= 0:
             raise ValueError("A repeat interval must be greater than zero")
 
-    def _visible_occurrences(self, task: Task, now: datetime, *, show_successors: bool = False) -> list[Task]:
-        """Materialize due repeat instances, chaining each one after the prior one."""
-        if not task.is_repeating or task.repeat_start_at is None or task.repeat_interval_seconds is None:
-            return []
-        elapsed_seconds = (now - task.repeat_start_at).total_seconds()
-        if elapsed_seconds < 0:
-            return []
-        last_index = int(elapsed_seconds // task.repeat_interval_seconds)
+    def _occurrence_records(self, task_id: int) -> _OccurrenceRecords:
+        """Load every stored occurrence row of one repeating series."""
         completed_rows = self.connection.execute(
             "SELECT occurrence_at FROM completed_occurrences WHERE task_id = ?",
-            (task.id,),
+            (task_id,),
         ).fetchall()
-        completed = {row["occurrence_at"] for row in completed_rows}
         deleted_rows = self.connection.execute(
             "SELECT occurrence_at, deleted_at FROM deleted_occurrences WHERE task_id = ?",
-            (task.id,),
+            (task_id,),
         ).fetchall()
-        deleted = {row["occurrence_at"]: from_storage(row["deleted_at"]) for row in deleted_rows}
         deferred_rows = self.connection.execute(
             "SELECT occurrence_at, defer_at FROM deferred_occurrences WHERE task_id = ?",
-            (task.id,),
+            (task_id,),
         ).fetchall()
-        deferred = {row["occurrence_at"]: from_storage(row["defer_at"]) for row in deferred_rows}
+        return _OccurrenceRecords(
+            completed=frozenset(row["occurrence_at"] for row in completed_rows),
+            deleted={row["occurrence_at"]: datetime.fromisoformat(row["deleted_at"]) for row in deleted_rows},
+            deferred={row["occurrence_at"]: datetime.fromisoformat(row["defer_at"]) for row in deferred_rows},
+        )
+
+    def _visible_occurrences(self, task: Task, now: datetime, *, show_successors: bool = False) -> list[Task]:
+        """Materialize due repeat instances, chaining each one after the prior one.
+
+        The occurrences due by ``now`` are numbered ``0 .. last_index``. Each
+        is either closed (completed, or deleted by ``now``) or open, and an
+        open occurrence waits for the one directly before it to be closed.
+        So the open occurrences form runs separated by closed ones: normally
+        only the first of each run is shown, and ``show_successors`` shows
+        all of them.
+
+        The runs are derived from the stored closed rows rather than by
+        visiting every occurrence since the series began. The work therefore
+        grows with the number of stored rows and of rows returned, not with
+        how long ago the series started or how short its interval is.
+        """
+        if not task.is_repeating or task.repeat_start_at is None or task.repeat_interval_seconds is None:
+            return []
+        start = task.repeat_start_at
+        if now < start:
+            return []
+        interval = timedelta(seconds=task.repeat_interval_seconds)
+        last_index = (now - start) // interval
+        records = self._occurrence_records(task.id)
+
+        closed_keys = set(records.completed)
+        # A deletion made after the viewed moment has not happened yet in an
+        # as-of view, so that occurrence still counts as open there.
+        closed_keys.update(key for key, deleted_at in records.deleted.items() if deleted_at <= now)
+        indexes = self._schedule_indexes.get(task.id)
+        if indexes is None or indexes.start != start or indexes.interval != interval:
+            # First look at this series, or its schedule was edited.
+            indexes = self._schedule_indexes[task.id] = _ScheduleIndexes(start, interval)
+        closed_indexes = sorted(
+            index for index in map(indexes.__getitem__, closed_keys) if index is not None and index <= last_index
+        )
+
+        # Walk the gaps between consecutive closed occurrences; each non-empty
+        # gap is one run of open occurrences. The sentinel just past
+        # ``last_index`` closes the final run.
+        open_runs: list[range] = []
+        previous_closed = -1
+        for closed_index in (*closed_indexes, last_index + 1):
+            if closed_index > previous_closed + 1:
+                open_runs.append(range(previous_closed + 1, closed_index))
+            previous_closed = closed_index
+
+        shown_indexes = chain.from_iterable(open_runs) if show_successors else (run.start for run in open_runs)
         occurrences: list[Task] = []
-        previous_occurrence_at: Optional[datetime] = None
-        for index in range(last_index + 1):
-            occurrence_at = task.repeat_start_at + timedelta(seconds=task.repeat_interval_seconds * index)
-            occurrence_key = to_storage(occurrence_at)
-            deleted_at = deleted.get(occurrence_key)
-            if occurrence_key in completed or (deleted_at is not None and deleted_at <= now):
-                previous_occurrence_at = occurrence_at
-                continue
-            display_at = deferred.get(occurrence_key, occurrence_at)
-            previous_key = to_storage(previous_occurrence_at) if previous_occurrence_at is not None else None
-            predecessor_is_closed = previous_key is None or previous_key in completed or (
-                deleted.get(previous_key) is not None and deleted[previous_key] <= now
-            )
-            if display_at is not None and display_at <= now and (show_successors or predecessor_is_closed):
+        for index in shown_indexes:
+            occurrence_at = start + interval * index
+            # A deferred occurrence keeps its place in the chain; only the
+            # time at which it may appear moves.
+            display_at = records.deferred.get(to_storage(occurrence_at), occurrence_at)
+            if display_at <= now:
                 occurrences.append(
                     replace(
                         task,
                         defer_at=display_at,
                         occurrence_at=occurrence_at,
-                        occurrence_predecessor_at=previous_occurrence_at,
+                        occurrence_predecessor_at=occurrence_at - interval if index > 0 else None,
                     )
                 )
-            previous_occurrence_at = occurrence_at
         return occurrences
 
     def _next_occurrence_after(self, task: Task, now: datetime) -> Optional[datetime]:
-        """Find the next future occurrence that has not already been completed."""
+        """Find when this series may next add a row to the live view.
+
+        That is the earlier of the next scheduled occurrence with no stored
+        row of its own and the earliest pending per-occurrence display time.
+        """
         if not task.is_repeating or task.repeat_start_at is None or task.repeat_interval_seconds is None:
             return None
         elapsed_seconds = (now - task.repeat_start_at).total_seconds()
         next_index = 0 if elapsed_seconds < 0 else int(elapsed_seconds // task.repeat_interval_seconds) + 1
-        completed_rows = self.connection.execute(
-            "SELECT occurrence_at FROM completed_occurrences WHERE task_id = ?",
-            (task.id,),
-        ).fetchall()
-        completed = {row["occurrence_at"] for row in completed_rows}
-        deleted_rows = self.connection.execute(
-            "SELECT occurrence_at FROM deleted_occurrences WHERE task_id = ?",
-            (task.id,),
-        ).fetchall()
-        deleted = {row["occurrence_at"] for row in deleted_rows}
-        deferred_rows = self.connection.execute(
-            "SELECT occurrence_at, defer_at FROM deferred_occurrences WHERE task_id = ?",
-            (task.id,),
-        ).fetchall()
-        deferred = {row["occurrence_at"]: from_storage(row["defer_at"]) for row in deferred_rows}
+        records = self._occurrence_records(task.id)
         delayed_candidates = [
             display_at
-            for occurrence_key, display_at in deferred.items()
-            if occurrence_key not in completed and occurrence_key not in deleted and display_at is not None and display_at > now
+            for occurrence_key, display_at in records.deferred.items()
+            if occurrence_key not in records.completed
+            and occurrence_key not in records.deleted
+            and display_at > now
         ]
-        # The next occurrence is normally the next index. A completed row can
-        # exist only when an old schedule was edited, so keep searching safely.
+        # The next occurrence is normally the next index. One that already has
+        # a stored row (closed ahead of time through Show successor tasks, or
+        # deferred and so covered by ``delayed_candidates``) is skipped; only
+        # finitely many rows exist, so the search always ends.
         while True:
             candidate = task.repeat_start_at + timedelta(seconds=task.repeat_interval_seconds * next_index)
             candidate_key = to_storage(candidate)
-            if candidate_key not in completed and candidate_key not in deleted and candidate_key not in deferred:
+            if (
+                candidate_key not in records.completed
+                and candidate_key not in records.deleted
+                and candidate_key not in records.deferred
+            ):
                 scheduled_candidate = candidate
                 break
             next_index += 1

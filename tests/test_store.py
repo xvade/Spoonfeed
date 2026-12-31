@@ -2,14 +2,51 @@
 
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
+import random
 import sqlite3
 from tempfile import TemporaryDirectory
+from typing import Optional
 import unittest
 
 from spoonfeed.store import TaskStore, check_database_file
 
 
 NOW = datetime(2026, 8, 21, 18, 0, tzinfo=timezone.utc)
+
+
+def walk_every_occurrence(
+    start: datetime,
+    interval: timedelta,
+    completed: set[datetime],
+    deleted: dict[datetime, datetime],
+    deferred: dict[datetime, datetime],
+    now: datetime,
+    show_successors: bool,
+) -> list[tuple[datetime, datetime, Optional[datetime]]]:
+    """Spell out the repeating-task rules by visiting every occurrence in turn.
+
+    This is the plain reading of the rules: an occurrence is shown once it is
+    due, still open, past any display time of its own, and (unless successors
+    are shown) directly preceded by a closed occurrence. The store reaches the
+    same answer without the walk; the tests compare the two.
+
+    Returns ``(scheduled time, display time, previous scheduled time)`` rows.
+    """
+
+    def is_closed(occurrence: datetime) -> bool:
+        return occurrence in completed or (occurrence in deleted and deleted[occurrence] <= now)
+
+    shown: list[tuple[datetime, datetime, Optional[datetime]]] = []
+    previous: Optional[datetime] = None
+    occurrence = start
+    while occurrence <= now:
+        if not is_closed(occurrence):
+            display_at = deferred.get(occurrence, occurrence)
+            if display_at <= now and (show_successors or previous is None or is_closed(previous)):
+                shown.append((occurrence, display_at, previous))
+        previous = occurrence
+        occurrence += interval
+    return shown
 
 
 class TaskStoreTests(unittest.TestCase):
@@ -463,6 +500,167 @@ class TaskStoreTests(unittest.TestCase):
         )
 
         self.assertEqual(self.store.next_deferred_at(NOW), NOW + timedelta(minutes=30))
+
+    def test_occurrence_closed_out_of_turn_leaves_an_open_one_on_each_side(self) -> None:
+        start = NOW - timedelta(hours=3)
+        series = self.store.create_task(
+            "Stretch", repeat_interval_seconds=3_600, repeat_start_at=start, created_at=start
+        )
+        # Show successor tasks lets a later occurrence be closed first.
+        self.store.complete_task(series.id, NOW, occurrence_at=start + timedelta(hours=1))
+
+        # The first occurrence is still open, and the third now follows a
+        # closed one, so both are shown; the fourth waits for the third.
+        visible = self.store.list_visible(NOW)
+        self.assertEqual([task.occurrence_at for task in visible], [start, start + timedelta(hours=2)])
+        self.assertEqual(
+            [task.occurrence_predecessor_at for task in visible], [None, start + timedelta(hours=1)]
+        )
+        successors = self.store.list_visible(NOW, show_successors=True)
+        self.assertEqual(
+            [task.occurrence_at for task in successors],
+            [start, start + timedelta(hours=2), start + timedelta(hours=3)],
+        )
+
+    def test_old_series_with_a_short_interval_lists_only_its_next_occurrence(self) -> None:
+        # Ten years of one-second occurrences is over 300 million of them.
+        # Listing has to work from the stored rows; visiting each occurrence
+        # would not finish in any reasonable time.
+        start = NOW - timedelta(days=3_650)
+        second = timedelta(seconds=1)
+        series = self.store.create_task(
+            "Breathe", repeat_interval_seconds=1, repeat_start_at=start, created_at=start
+        )
+
+        self.assertEqual([task.occurrence_at for task in self.store.list_visible(NOW)], [start])
+
+        self.store.complete_task(series.id, NOW, occurrence_at=start)
+        self.store.delete_occurrence(series.id, start + second, NOW)
+        visible = self.store.list_visible(NOW)
+        self.assertEqual([task.occurrence_at for task in visible], [start + 2 * second])
+        self.assertEqual(visible[0].occurrence_predecessor_at, start + second)
+
+        # Deferring the next occurrence hides it without letting a later one
+        # jump the queue, and the refresh timer is aimed at its new time.
+        self.store.defer_task(series.id, NOW + timedelta(minutes=5), occurrence_at=start + 2 * second)
+        self.assertEqual(self.store.list_visible(NOW), [])
+        self.assertEqual(self.store.next_deferred_at(NOW), NOW + second)
+        self.assertEqual(
+            [task.occurrence_at for task in self.store.list_visible(NOW + timedelta(minutes=5))],
+            [start + 2 * second],
+        )
+
+    def test_rows_left_by_a_schedule_edit_only_count_where_they_fit_the_new_schedule(self) -> None:
+        start = NOW - timedelta(hours=4)
+        series = self.store.create_task(
+            "Water plants", repeat_interval_seconds=3_600, repeat_start_at=start, created_at=start
+        )
+        self.store.complete_task(series.id, NOW, occurrence_at=start)
+        self.store.complete_task(series.id, NOW, occurrence_at=start + timedelta(hours=1))
+
+        # Moving the start by a whole interval keeps the old second occurrence
+        # on the schedule, where it is now the first and is already closed.
+        self.store.update_task(
+            series.id, "Water plants", "", start,
+            repeat_interval_seconds=3_600, repeat_start_at=start + timedelta(hours=1),
+        )
+        self.assertEqual(
+            [task.occurrence_at for task in self.store.list_visible(NOW)], [start + timedelta(hours=2)]
+        )
+
+        # Moving it by half an interval leaves no stored row on the schedule,
+        # so the series starts again from its first occurrence.
+        self.store.update_task(
+            series.id, "Water plants", "", start,
+            repeat_interval_seconds=3_600, repeat_start_at=start + timedelta(minutes=30),
+        )
+        self.assertEqual(
+            [task.occurrence_at for task in self.store.list_visible(NOW)], [start + timedelta(minutes=30)]
+        )
+
+    def test_occurrence_listing_matches_a_walk_over_every_occurrence(self) -> None:
+        # Drive several series through a long random history of completions,
+        # deletions, deferrals and schedule edits, mirroring each accepted
+        # action in plain sets and dicts. After every action the store's
+        # listing must equal the occurrence-by-occurrence walk over that
+        # mirror, at past, present and future view times, in both modes.
+        rng = random.Random(20261231)
+        created = NOW - timedelta(days=30)
+        series_models = []
+        for number in range(4):
+            start = NOW + timedelta(minutes=rng.randint(-600, 60), microseconds=rng.choice([0, 250_000]))
+            interval = timedelta(minutes=rng.choice([30, 60, 90]))
+            task = self.store.create_task(
+                f"Series {number}",
+                repeat_interval_seconds=int(interval.total_seconds()),
+                repeat_start_at=start,
+                created_at=created,
+            )
+            series_models.append(
+                {"id": task.id, "start": start, "interval": interval, "completed": set(), "deleted": {}, "deferred": {}}
+            )
+
+        comparisons = 0
+        for step in range(120):
+            model = rng.choice(series_models)
+            start, interval = model["start"], model["interval"]
+            occurrence = start + interval * rng.randint(0, 24)
+            moment = start + interval * rng.uniform(-1, 26)
+            action = rng.random()
+            if action < 0.40:
+                if occurrence in model["deleted"]:
+                    with self.assertRaises(ValueError):
+                        self.store.complete_task(model["id"], moment, occurrence_at=occurrence)
+                else:
+                    self.store.complete_task(model["id"], moment, occurrence_at=occurrence)
+                    model["completed"].add(occurrence)
+                    model["deferred"].pop(occurrence, None)
+            elif action < 0.65:
+                if occurrence in model["completed"] or occurrence in model["deleted"]:
+                    with self.assertRaises(ValueError):
+                        self.store.delete_occurrence(model["id"], occurrence, moment)
+                else:
+                    self.store.delete_occurrence(model["id"], occurrence, moment)
+                    model["deleted"][occurrence] = moment
+                    model["deferred"].pop(occurrence, None)
+            elif action < 0.92:
+                self.store.defer_task(model["id"], moment, occurrence_at=occurrence)
+                model["deferred"][occurrence] = moment
+            else:
+                # Edit the schedule. Rows stored for the old schedule stay in
+                # the database and matter only where they land on the new one.
+                model["start"] = start + rng.choice([timedelta(0), interval, -interval, timedelta(seconds=13)])
+                model["interval"] = rng.choice([interval, timedelta(minutes=45), timedelta(hours=2)])
+                self.store.update_task(
+                    model["id"], f"Series edited at step {step}", "", model["start"],
+                    repeat_interval_seconds=int(model["interval"].total_seconds()),
+                    repeat_start_at=model["start"],
+                )
+
+            view_times = [
+                model["start"] - timedelta(seconds=1),
+                model["start"],
+                model["start"] + model["interval"] * rng.randint(0, 26),
+                model["start"] + model["interval"] * rng.uniform(0, 26),
+                moment,
+            ]
+            for view_time in view_times:
+                for show_successors in (False, True):
+                    listed = self.store.list_visible(view_time, show_successors=show_successors)
+                    for checked in series_models:
+                        expected = walk_every_occurrence(
+                            checked["start"], checked["interval"], checked["completed"],
+                            checked["deleted"], checked["deferred"], view_time, show_successors,
+                        )
+                        actual = [
+                            (task.occurrence_at, task.defer_at, task.occurrence_predecessor_at)
+                            for task in listed
+                            if task.id == checked["id"]
+                        ]
+                        self.assertEqual(actual, expected, f"step {step}, view {view_time}, successors {show_successors}")
+                        comparisons += 1
+        # Guard against the loop silently comparing nothing.
+        self.assertEqual(comparisons, 120 * 5 * 2 * 4)
 
     def test_repeating_task_requires_positive_interval_and_start_time(self) -> None:
         with self.assertRaises(ValueError):
