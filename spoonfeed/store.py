@@ -60,6 +60,12 @@ class Task:
     # Low-energy status is durable task metadata and applies to every instance
     # of a repeating series.
     low_energy: bool = False
+    # Which button closed the task is kept for the record. An "Already done"
+    # check-off is a completion like any other, and "Won't do" closes a task
+    # the way deletion does (``deleted_at`` holds when it happened). These
+    # flags are what tells each pair apart afterwards.
+    already_done: bool = False
+    wont_do: bool = False
     parent_id: Optional[int] = None
     depth: int = 0
     hidden_child_count: int = 0
@@ -166,6 +172,8 @@ class TaskStore:
                 completed_at TEXT,
                 deleted_at TEXT,
                 low_energy INTEGER NOT NULL DEFAULT 0 CHECK(low_energy IN (0, 1)),
+                already_done INTEGER NOT NULL DEFAULT 0 CHECK(already_done IN (0, 1)),
+                wont_do INTEGER NOT NULL DEFAULT 0 CHECK(wont_do IN (0, 1)),
                 repeat_interval_seconds INTEGER,
                 repeat_start_at TEXT,
                 parent_id INTEGER REFERENCES tasks(id),
@@ -191,26 +199,42 @@ class TaskStore:
             # Additive migration keeps existing tasks in the neutral-energy
             # category rather than unexpectedly tinting or filtering them.
             self.connection.execute("ALTER TABLE tasks ADD COLUMN low_energy INTEGER NOT NULL DEFAULT 0")
+        # Tasks closed before these columns existed were closed with Complete
+        # or Delete, which is what the default of 0 records.
+        if "already_done" not in columns:
+            self.connection.execute("ALTER TABLE tasks ADD COLUMN already_done INTEGER NOT NULL DEFAULT 0")
+        if "wont_do" not in columns:
+            self.connection.execute("ALTER TABLE tasks ADD COLUMN wont_do INTEGER NOT NULL DEFAULT 0")
         self.connection.execute(
             """
             CREATE TABLE IF NOT EXISTS completed_occurrences (
                 task_id INTEGER NOT NULL REFERENCES tasks(id),
                 occurrence_at TEXT NOT NULL,
                 completed_at TEXT NOT NULL,
+                already_done INTEGER NOT NULL DEFAULT 0 CHECK(already_done IN (0, 1)),
                 PRIMARY KEY(task_id, occurrence_at)
             )
             """
         )
+        occurrence_columns = {row["name"] for row in self.connection.execute("PRAGMA table_info(completed_occurrences)")}
+        if "already_done" not in occurrence_columns:
+            self.connection.execute(
+                "ALTER TABLE completed_occurrences ADD COLUMN already_done INTEGER NOT NULL DEFAULT 0"
+            )
         self.connection.execute(
             """
             CREATE TABLE IF NOT EXISTS deleted_occurrences (
                 task_id INTEGER NOT NULL REFERENCES tasks(id),
                 occurrence_at TEXT NOT NULL,
                 deleted_at TEXT NOT NULL,
+                wont_do INTEGER NOT NULL DEFAULT 0 CHECK(wont_do IN (0, 1)),
                 PRIMARY KEY(task_id, occurrence_at)
             )
             """
         )
+        occurrence_columns = {row["name"] for row in self.connection.execute("PRAGMA table_info(deleted_occurrences)")}
+        if "wont_do" not in occurrence_columns:
+            self.connection.execute("ALTER TABLE deleted_occurrences ADD COLUMN wont_do INTEGER NOT NULL DEFAULT 0")
         self.connection.execute(
             """
             CREATE TABLE IF NOT EXISTS deferred_occurrences (
@@ -378,7 +402,8 @@ class TaskStore:
             deleted_occurrence_rows = self.connection.execute(
                 """
                 SELECT tasks.*, deleted_occurrences.occurrence_at AS occurrence_at,
-                       deleted_occurrences.deleted_at AS occurrence_deleted_at
+                       deleted_occurrences.deleted_at AS occurrence_deleted_at,
+                       deleted_occurrences.wont_do AS occurrence_wont_do
                 FROM deleted_occurrences
                 JOIN tasks ON tasks.id = deleted_occurrences.task_id
                 WHERE deleted_occurrences.deleted_at >= ?
@@ -399,6 +424,7 @@ class TaskStore:
                             defer_at=occurrence_at,
                             occurrence_at=occurrence_at,
                             deleted_at=deleted_at,
+                            wont_do=bool(row["occurrence_wont_do"]),
                         )
                     )
         if low_energy is not None:
@@ -473,7 +499,8 @@ class TaskStore:
         occurrence_rows = self.connection.execute(
             """
             SELECT tasks.*, completed_occurrences.occurrence_at AS occurrence_at,
-                   completed_occurrences.completed_at AS occurrence_completed_at
+                   completed_occurrences.completed_at AS occurrence_completed_at,
+                   completed_occurrences.already_done AS occurrence_already_done
             FROM completed_occurrences
             JOIN tasks ON tasks.id = completed_occurrences.task_id
             WHERE completed_occurrences.completed_at >= ? AND tasks.deleted_at IS NULL
@@ -492,6 +519,7 @@ class TaskStore:
                         defer_at=occurrence_at,
                         occurrence_at=occurrence_at,
                         completed_at=completed_at,
+                        already_done=bool(row["occurrence_already_done"]),
                     )
                 )
         return sorted(completed, key=lambda task: (task.completed_at or task.created_at, task.id), reverse=True)
@@ -589,8 +617,14 @@ class TaskStore:
         at: Optional[datetime] = None,
         *,
         occurrence_at: Optional[datetime] = None,
+        already_done: bool = False,
     ) -> Task:
-        """Complete one task, or exactly one occurrence of a recurring series."""
+        """Complete one task, or exactly one occurrence of a recurring series.
+
+        ``already_done`` records that the task was checked off with the
+        **Already done** button instead of **Complete**. It is a completion in
+        every other respect.
+        """
         before = self._snapshot()
         task = self.get_task(task_id)
         if task.is_repeating:
@@ -604,10 +638,10 @@ class TaskStore:
             completed_at = at or utc_now()
             self.connection.execute(
                 """
-                INSERT OR IGNORE INTO completed_occurrences(task_id, occurrence_at, completed_at)
-                VALUES (?, ?, ?)
+                INSERT OR IGNORE INTO completed_occurrences(task_id, occurrence_at, completed_at, already_done)
+                VALUES (?, ?, ?, ?)
                 """,
-                (task_id, to_storage(occurrence_at), to_storage(completed_at)),
+                (task_id, to_storage(occurrence_at), to_storage(completed_at), int(already_done)),
             )
             # A completed occurrence can no longer need a custom display time.
             self.connection.execute(
@@ -616,22 +650,44 @@ class TaskStore:
             )
             self.connection.commit()
             self._record_action(before)
-            return replace(task, defer_at=occurrence_at, occurrence_at=occurrence_at, completed_at=completed_at)
+            return replace(
+                task,
+                defer_at=occurrence_at,
+                occurrence_at=occurrence_at,
+                completed_at=completed_at,
+                already_done=already_done,
+            )
         self._ensure_children_closed(task_id)
-        closed = self._close_task(task_id, "completed_at", at or utc_now())
+        closed = self._close_task(
+            task_id, "completed_at", at or utc_now(), flag_column="already_done" if already_done else None
+        )
         self._record_action(before)
         return closed
 
-    def delete_task(self, task_id: int, at: Optional[datetime] = None) -> Task:
-        """Mark a whole task or repeating series deleted without erasing it."""
+    def delete_task(self, task_id: int, at: Optional[datetime] = None, *, wont_do: bool = False) -> Task:
+        """Mark a whole task or repeating series deleted without erasing it.
+
+        ``wont_do`` records that the task was closed with the **Won't do**
+        button: the user decided against doing it, as opposed to removing it.
+        Such a task is hidden, and unblocks its successors, exactly as a
+        deleted one does.
+        """
         before = self._snapshot()
         self._ensure_children_closed(task_id)
-        deleted = self._close_task(task_id, "deleted_at", at or utc_now())
+        deleted = self._close_task(
+            task_id, "deleted_at", at or utc_now(), flag_column="wont_do" if wont_do else None
+        )
         self._record_action(before)
         return deleted
 
-    def delete_occurrence(self, task_id: int, occurrence_at: datetime, at: Optional[datetime] = None) -> Task:
-        """Delete one active repeating occurrence while leaving its series intact."""
+    def delete_occurrence(
+        self, task_id: int, occurrence_at: datetime, at: Optional[datetime] = None, *, wont_do: bool = False
+    ) -> Task:
+        """Delete one active repeating occurrence while leaving its series intact.
+
+        ``wont_do`` has the meaning it has in :meth:`delete_task`, for this
+        one occurrence.
+        """
         before = self._snapshot()
         task = self.get_task(task_id)
         if not task.is_active or not task.is_repeating:
@@ -649,8 +705,8 @@ class TaskStore:
             raise ValueError("Only active repeating occurrences can be deleted")
         deleted_at = at or utc_now()
         self.connection.execute(
-            "INSERT INTO deleted_occurrences(task_id, occurrence_at, deleted_at) VALUES (?, ?, ?)",
-            (task_id, occurrence_key, to_storage(deleted_at)),
+            "INSERT INTO deleted_occurrences(task_id, occurrence_at, deleted_at, wont_do) VALUES (?, ?, ?, ?)",
+            (task_id, occurrence_key, to_storage(deleted_at), int(wont_do)),
         )
         # A removed occurrence should not keep a stale display-time override.
         self.connection.execute(
@@ -659,7 +715,9 @@ class TaskStore:
         )
         self.connection.commit()
         self._record_action(before)
-        return replace(task, defer_at=occurrence_at, occurrence_at=occurrence_at, deleted_at=deleted_at)
+        return replace(
+            task, defer_at=occurrence_at, occurrence_at=occurrence_at, deleted_at=deleted_at, wont_do=wont_do
+        )
 
     def defer_task(self, task_id: int, until: datetime, *, occurrence_at: Optional[datetime] = None) -> Task:
         """Hide a task or move one repeating occurrence's display time."""
@@ -722,11 +780,14 @@ class TaskStore:
         """Whether the current application session has an action to redo."""
         return bool(self._redo_stack)
 
-    def _close_task(self, task_id: int, column: str, at: datetime) -> Task:
-        # ``column`` is internal and fixed by the public methods above; it is
-        # not user input, so interpolation here cannot construct arbitrary SQL.
+    def _close_task(self, task_id: int, column: str, at: datetime, *, flag_column: Optional[str] = None) -> Task:
+        # ``column`` and ``flag_column`` are internal and fixed by the public
+        # methods above; they are not user input, so interpolation here cannot
+        # construct arbitrary SQL. ``flag_column`` names the 0/1 column that
+        # records which button closed the task, when it was not the usual one.
+        flag_assignment = f", {flag_column} = 1" if flag_column is not None else ""
         result = self.connection.execute(
-            f"UPDATE tasks SET {column} = ? "
+            f"UPDATE tasks SET {column} = ?{flag_assignment} "
             "WHERE id = ? AND completed_at IS NULL AND deleted_at IS NULL",
             (to_storage(at), task_id),
         )
@@ -808,17 +869,19 @@ class TaskStore:
         self.connection.execute("DELETE FROM deferred_occurrences")
         self.connection.execute("DELETE FROM daily_task_stars")
         self.connection.execute("DELETE FROM tasks")
-        if tasks:
-            placeholders = ", ".join("?" for _ in tasks[0])
-            self.connection.executemany(f"INSERT INTO tasks VALUES ({placeholders})", tasks)
-        if occurrences:
-            self.connection.executemany("INSERT INTO completed_occurrences VALUES (?, ?, ?)", occurrences)
-        if deleted_occurrences:
-            self.connection.executemany("INSERT INTO deleted_occurrences VALUES (?, ?, ?)", deleted_occurrences)
-        if deferred_occurrences:
-            self.connection.executemany("INSERT INTO deferred_occurrences VALUES (?, ?, ?)", deferred_occurrences)
-        if daily_stars:
-            self.connection.executemany("INSERT INTO daily_task_stars VALUES (?, ?, ?)", daily_stars)
+        # Rows are whole table rows in table order, as ``_snapshot`` read
+        # them, so the number of placeholders follows the row. A database
+        # that gained columns by migration and a new one both restore.
+        for table, rows in (
+            ("tasks", tasks),
+            ("completed_occurrences", occurrences),
+            ("deleted_occurrences", deleted_occurrences),
+            ("deferred_occurrences", deferred_occurrences),
+            ("daily_task_stars", daily_stars),
+        ):
+            if rows:
+                placeholders = ", ".join("?" for _ in rows[0])
+                self.connection.executemany(f"INSERT INTO {table} VALUES ({placeholders})", rows)
         self.connection.commit()
 
     @staticmethod
@@ -1101,6 +1164,8 @@ class TaskStore:
             completed_at=from_storage(row["completed_at"]),
             deleted_at=from_storage(row["deleted_at"]),
             low_energy=bool(row["low_energy"]),
+            already_done=bool(row["already_done"]),
+            wont_do=bool(row["wont_do"]),
             repeat_interval_seconds=row["repeat_interval_seconds"],
             repeat_start_at=from_storage(row["repeat_start_at"]),
             parent_id=row["parent_id"],

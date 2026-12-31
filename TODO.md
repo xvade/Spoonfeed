@@ -4,6 +4,35 @@
 
 Newest first at the top, then roughly in the order the features were added.
 
+- Replaced the row's defer button (**+1 hour** / **Next midnight**) with
+  **Already done** / **Won't do**, as xvade asked on 2026-12-31. This departs
+  from `PROMPT.md`, which asks for the defer buttons; a task is now postponed
+  only through **Show after** in its edit dialog.
+  - **Already done** is a completion without the sound and image offer.
+    **Won't do** (Shift) closes a task the way Delete does. Both are handled by
+    `SpoonfeedWindow.dismiss_task`.
+  - The store records the button: `tasks.already_done` and `tasks.wont_do`,
+    plus the same flags on `completed_occurrences` and `deleted_occurrences`
+    for single repeating occurrences. A won't-do task has `deleted_at` set, so
+    every existing "is it closed" rule applies unchanged; the flag only tells
+    it apart. Older databases gain the columns on open. Only the recently
+    closed view shows the difference so far (a "won't do" label).
+  - `TaskStore.defer_task` and the `deferred_occurrences` table are still
+    there and still honoured when listing, but no button calls `defer_task`
+    any more. A repeating occurrence can therefore no longer be postponed on
+    its own from the interface. Remove them or give them a new entry point
+    once it is clear which is wanted.
+  - Complete/Delete and the new button now show a warning when the store
+    refuses a close (a parent with open subtasks). Before, the error from
+    Complete/Delete went unreported.
+- Row buttons are built by `two_label_button`, which fixes each button's width
+  to the wider of its normal and Shift labels, so holding Shift rewords them in
+  place.
+- The task list and the history window can no longer scroll sideways.
+  `use_viewport_width` makes the list exactly as wide as its viewport, and
+  `ElidedLabel` (task names and dependency cues) cuts text short with "…"
+  instead of forcing the row wider. A row that still cannot fit, such as one
+  nested dozens of levels deep in a narrow window, is clipped at the right.
 - Fixed rescheduled overdue tasks being blocked from deferral by expired due
   dates on completed/deleted subtasks or successors. Both **+1 hour** and manual
   display-time edits now ignore closed relatives; the task's own deadline and
@@ -50,10 +79,12 @@ Newest first at the top, then roughly in the order the features were added.
   is successfully checked off (but never after deletion).
 - Defer actions now use the active View as of timestamp: `+1 hour` adds an
   hour to it, while Shift-held Next midnight finds the following local midnight
-  after it. The live Now view continues to use the current time.
+  after it. The live Now view continues to use the current time. (These row
+  buttons were later removed; see the first entry.)
 - Repeating-task defer actions now persist a display-time override only for the
   selected occurrence. The series start and interval remain unchanged, and the
-  override participates in undo/redo and refresh scheduling.
+  override participates in undo/redo and refresh scheduling. (Stored overrides
+  still apply, but the buttons that created them were later removed.)
 - Consecutive repeating occurrences now form an implicit predecessor chain:
   only the next incomplete occurrence shows normally; Show successor tasks
   reveals later occurrences and marks their previous-occurrence dependency.
@@ -83,14 +114,9 @@ Every feature from `PROMPT.md` is implemented. Keep future work focused on UX
 polish, migrations, and expanded test scenarios rather than changing the
 established task rules.
 
-Requested by xvade on 2026-12-31, not started:
+Requested by xvade on 2026-12-31, not started (the row-button and layout
+requests from the same day are done; see the top of this file):
 
-- [ ] Remove the **+1 hour** / **Next midnight** row button. Put one button in
-  its place that reads **Already done**, and **Won't do** while Shift is held.
-- [ ] Row buttons keep one size whether or not Shift is held: each is always
-  wide enough for either of its two labels.
-- [ ] The task list never scrolls sideways. A task name that does not fit is
-  cut short with "…".
 - [ ] Let the user choose the database file.
 - [ ] Add a tagging system. To start with:
   - Tags can be created and deleted.

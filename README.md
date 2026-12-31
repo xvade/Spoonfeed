@@ -32,10 +32,16 @@ shortcut remains available even when focus changes as the completed row
 disappears. Confirming displays an image only 20% of the time. Any key closes
 the image window, which also closes automatically after one minute.
 
-The `+1 hour` and Shift-held `Next midnight` defer actions are calculated from
-the active **View as of** time. In the live `Now` view, that reference is the
-current time. On repeating tasks, they move only the selected occurrence's
-display time; they do not shift the series schedule.
+Each task row has a second closing button next to **Complete**. **Already
+done** is for a task that turns out to be finished already: it checks the task
+off just as **Complete** does, but quietly, with no sound and no image offer.
+While Shift is held the button reads **Won't do** and closes the task as
+something you decided against; such a task is hidden like a deleted one but is
+recorded, and labelled, as "won't do". On a repeating task both act on the one
+occurrence shown. Spoonfeed keeps a record of which button closed each task.
+
+To postpone a task, edit its **Show after** time. (Earlier versions had
+`+1 hour` and `Next midnight` row buttons for this; they were removed.)
 
 Repeating occurrences are sequential by default: the next occurrence appears
 after its preceding occurrence is checked off. **Show successor tasks** reveals
@@ -91,8 +97,13 @@ repeat intervals if their old application used a different time unit.
 - **Complete** stores a completion timestamp and removes the task from the
   default list. Hold Shift to turn it into **Delete**, which instead stores a
   deletion timestamp.
-- **+1 hour** defers the task by an hour. Hold Shift to make it defer until the
-  next local midnight.
+- **Already done** checks a task off without the sound or the image offer.
+  Hold Shift to turn it into **Won't do**, which closes the task as one you
+  chose not to do. Neither can close a parent that still has open subtasks.
+- Holding Shift only changes what the row buttons say; they keep their size
+  and position.
+- The task list never scrolls sideways. A name too long for the window is cut
+  short with "…"; hover over it to read the whole name.
 - In the task form, select **Repeat task** to set an interval and repeat start.
   Occurrences appear one at a time: the next one shows once it is due and the
   one before it has been completed or deleted. Completing or Shift-deleting an
@@ -110,10 +121,11 @@ repeat intervals if their old application used a different time unit.
 - Use Cmd+Z / Cmd+Shift+Z (or Ctrl equivalents) to undo and redo task changes
   during the current application session.
 - The view bar lets you inspect a past or future point, reveal successor tasks,
-  include recently completed/deleted tasks from a chosen time, and switch among
-  all, low-energy, or non-low-energy tasks.
-- Enable **Set due date** in the task form to prevent any defer action that
-  would hide the task—or an affected subtask or successor—at/after its deadline.
+  include recently completed, deleted or won't-do tasks from a chosen time, and
+  switch among all, low-energy, or non-low-energy tasks.
+- Enable **Set due date** in the task form to prevent any **Show after** time
+  that would hide the task—or an affected subtask or successor—at/after its
+  deadline.
   Completed and deleted related tasks do not block deferral. Active related
   deadlines still apply when you change the task's own due date.
 

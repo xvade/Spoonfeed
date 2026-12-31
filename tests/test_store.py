@@ -143,6 +143,152 @@ class TaskStoreTests(unittest.TestCase):
         self.assertIn("low_energy", {row["name"] for row in migrated.connection.execute("PRAGMA table_info(tasks)")})
         self.assertFalse(migrated.get_task(1).low_energy)
 
+    def test_already_done_and_wont_do_record_which_button_closed_a_task(self) -> None:
+        completed = self.store.create_task("Completed", created_at=NOW)
+        already_done = self.store.create_task("Already done", created_at=NOW)
+        deleted = self.store.create_task("Deleted", created_at=NOW)
+        wont_do = self.store.create_task("Won't do", created_at=NOW)
+        blocked = self.store.create_task("After the won't-do task", created_at=NOW, predecessor_id=wont_do.id)
+
+        self.store.complete_task(completed.id, NOW)
+        returned = self.store.complete_task(already_done.id, NOW, already_done=True)
+        self.store.delete_task(deleted.id, NOW)
+        self.assertTrue(self.store.delete_task(wont_do.id, NOW, wont_do=True).wont_do)
+
+        self.assertTrue(returned.already_done)
+        self.assertEqual(
+            {task.title: (task.already_done, task.wont_do) for task in map(self.store.get_task, range(1, 5))},
+            {
+                "Completed": (False, False),
+                "Already done": (True, False),
+                "Deleted": (False, False),
+                "Won't do": (False, True),
+            },
+        )
+        # An already-done task is a completed one, and a won't-do task is
+        # closed the way a deleted one is: hidden, out of the checked-off
+        # history, and no longer holding back its successor.
+        self.assertEqual(self.store.get_task(already_done.id).completed_at, NOW)
+        self.assertEqual(self.store.get_task(wont_do.id).deleted_at, NOW)
+        self.assertEqual([task.id for task in self.store.list_visible(NOW)], [blocked.id])
+        self.assertEqual(
+            {task.title for task in self.store.list_completed_since(NOW)}, {"Completed", "Already done"}
+        )
+        with self.assertRaises(ValueError):
+            self.store.complete_task(wont_do.id, NOW, already_done=True)
+
+        # Undo and redo carry the record along with the close itself.
+        self.assertTrue(self.store.undo())
+        self.assertTrue(self.store.get_task(wont_do.id).is_active)
+        self.assertFalse(self.store.get_task(wont_do.id).wont_do)
+        self.assertTrue(self.store.redo())
+        self.assertTrue(self.store.get_task(wont_do.id).wont_do)
+
+    def test_already_done_and_wont_do_are_recorded_per_repeating_occurrence(self) -> None:
+        start = NOW - timedelta(hours=3)
+        hour = timedelta(hours=1)
+        series = self.store.create_task(
+            "Series", repeat_interval_seconds=3_600, repeat_start_at=start, created_at=start
+        )
+
+        self.store.complete_task(series.id, NOW, occurrence_at=start)
+        self.store.complete_task(series.id, NOW, occurrence_at=start + hour, already_done=True)
+        self.store.delete_occurrence(series.id, start + 2 * hour, NOW, wont_do=True)
+        self.store.delete_occurrence(series.id, start + 3 * hour, NOW)
+
+        self.assertEqual(
+            {task.occurrence_at: task.already_done for task in self.store.list_completed_since(start)},
+            {start: False, start + hour: True},
+        )
+        closed = self.store.list_visible(NOW, recent_closed_since=start)
+        self.assertEqual(
+            {task.occurrence_at: task.wont_do for task in closed}, {start + 2 * hour: True, start + 3 * hour: False}
+        )
+        # The series itself stays open and unmarked.
+        self.assertTrue(self.store.get_task(series.id).is_active)
+        self.assertFalse(self.store.get_task(series.id).wont_do)
+
+    def test_database_from_before_the_close_records_is_migrated_in_place(self) -> None:
+        legacy_path = Path(self.directory.name) / "legacy.db"
+        connection = sqlite3.connect(legacy_path)
+        # The schema as it was before already_done and wont_do existed.
+        connection.executescript(
+            """
+            CREATE TABLE tasks (
+                id INTEGER PRIMARY KEY,
+                title TEXT NOT NULL CHECK(length(trim(title)) > 0),
+                notes TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                defer_at TEXT NOT NULL,
+                completed_at TEXT,
+                deleted_at TEXT,
+                low_energy INTEGER NOT NULL DEFAULT 0 CHECK(low_energy IN (0, 1)),
+                repeat_interval_seconds INTEGER,
+                repeat_start_at TEXT,
+                parent_id INTEGER REFERENCES tasks(id),
+                predecessor_id INTEGER REFERENCES tasks(id),
+                due_at TEXT
+            );
+            CREATE TABLE completed_occurrences (
+                task_id INTEGER NOT NULL REFERENCES tasks(id),
+                occurrence_at TEXT NOT NULL,
+                completed_at TEXT NOT NULL,
+                PRIMARY KEY(task_id, occurrence_at)
+            );
+            CREATE TABLE deleted_occurrences (
+                task_id INTEGER NOT NULL REFERENCES tasks(id),
+                occurrence_at TEXT NOT NULL,
+                deleted_at TEXT NOT NULL,
+                PRIMARY KEY(task_id, occurrence_at)
+            );
+            """
+        )
+        stamp = NOW.isoformat()
+        start = NOW - timedelta(hours=3)
+        connection.executemany(
+            "INSERT INTO tasks(title, created_at, defer_at, completed_at, deleted_at) VALUES (?, ?, ?, ?, ?)",
+            [("Old completed", stamp, stamp, stamp, None), ("Old deleted", stamp, stamp, None, stamp)],
+        )
+        connection.execute(
+            "INSERT INTO tasks(title, created_at, defer_at, repeat_interval_seconds, repeat_start_at) "
+            "VALUES ('Old series', ?, ?, 3600, ?)",
+            (start.isoformat(), start.isoformat(), start.isoformat()),
+        )
+        connection.execute("INSERT INTO completed_occurrences VALUES (3, ?, ?)", (start.isoformat(), stamp))
+        connection.execute(
+            "INSERT INTO deleted_occurrences VALUES (3, ?, ?)", ((start + timedelta(hours=1)).isoformat(), stamp)
+        )
+        connection.commit()
+        connection.close()
+
+        migrated = TaskStore(legacy_path)
+        self.addCleanup(migrated.close)
+        # Everything closed before the migration counts as Complete or Delete.
+        self.assertEqual(
+            [(task.already_done, task.wont_do) for task in map(migrated.get_task, (1, 2, 3))], [(False, False)] * 3
+        )
+        self.assertEqual([task.already_done for task in migrated.list_completed_since(start)], [False, False])
+        closed = migrated.list_visible(NOW, recent_closed_since=start)
+        self.assertEqual([task.wont_do for task in closed if not task.is_active], [False, False, False])
+
+        # New closes are recorded, and undo/redo rebuild the migrated tables,
+        # whose new columns sit at the end instead of where a new database
+        # has them.
+        migrated.complete_task(3, NOW, occurrence_at=start + timedelta(hours=2), already_done=True)
+        migrated.delete_occurrence(3, start + timedelta(hours=3), NOW, wont_do=True)
+        self.assertTrue(migrated.undo())
+        self.assertTrue(migrated.undo())
+        self.assertEqual(len(migrated.list_completed_since(start)), 2)
+        self.assertTrue(migrated.redo())
+        self.assertTrue(migrated.redo())
+        self.assertEqual(
+            sorted(task.already_done for task in migrated.list_completed_since(start)), [False, False, True]
+        )
+        self.assertEqual(
+            sorted(task.wont_do for task in migrated.list_visible(NOW, recent_closed_since=start) if not task.is_active),
+            [False, False, False, True],
+        )
+
     def test_next_deferred_time_ignores_closed_and_already_visible_tasks(self) -> None:
         visible = self.store.create_task("Visible", created_at=NOW)
         first_future = self.store.create_task("First future", defer_at=NOW + timedelta(minutes=2), created_at=NOW)

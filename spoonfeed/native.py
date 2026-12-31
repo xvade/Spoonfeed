@@ -14,8 +14,8 @@ import random
 import sys
 from typing import Callable, Optional
 
-from PySide6.QtCore import QDateTime, QEvent, QObject, Qt, QTimer, QUrl, Signal
-from PySide6.QtGui import QColor, QCloseEvent, QKeyEvent, QMouseEvent, QPalette, QPixmap
+from PySide6.QtCore import QDateTime, QEvent, QObject, QSize, Qt, QTimer, QUrl, Signal
+from PySide6.QtGui import QColor, QCloseEvent, QKeyEvent, QMouseEvent, QPainter, QPaintEvent, QPalette, QPixmap
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtWidgets import (
     QApplication,
@@ -33,6 +33,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
     QSpinBox,
     QTextEdit,
     QToolButton,
@@ -54,18 +55,78 @@ def local_timezone() -> tzinfo:
     return datetime.now().astimezone().tzinfo or timezone.utc
 
 
-def next_local_midnight(reference_at: datetime) -> datetime:
-    """Calculate the next local midnight after ``reference_at`` for SQLite."""
-    local_reference = reference_at.astimezone(local_timezone())
-    tomorrow = (local_reference + timedelta(days=1)).date()
-    return datetime.combine(tomorrow, datetime.min.time(), local_reference.tzinfo).astimezone(timezone.utc)
-
-
 def previous_local_midnight() -> datetime:
     """Return the local midnight that began the previous calendar day in UTC."""
     local_now = datetime.now().astimezone()
     today_midnight = datetime.combine(local_now.date(), datetime.min.time(), local_now.tzinfo)
     return (today_midnight - timedelta(days=1)).astimezone(timezone.utc)
+
+
+class ElidedLabel(QLabel):
+    """A one-line label that shortens its text with "…" when space runs out.
+
+    An ordinary ``QLabel`` refuses to be narrower than its text, which makes
+    one long task name push its whole row, and so the list, wider than the
+    window. This label reports a small minimum width instead and draws as much
+    of the text as fits. ``text()`` still returns the full text.
+    """
+
+    # How much text stays readable before the "…" at the narrowest size.
+    MINIMUM_VISIBLE_CHARACTERS = 4
+
+    def minimumSizeHint(self) -> QSize:  # noqa: N802 (Qt naming convention)
+        hint = super().minimumSizeHint()
+        metrics = self.fontMetrics()
+        margins = self.contentsMargins()
+        narrowest = (
+            metrics.horizontalAdvance("…")
+            + metrics.averageCharWidth() * self.MINIMUM_VISIBLE_CHARACTERS
+            + margins.left()
+            + margins.right()
+        )
+        return QSize(min(hint.width(), narrowest), hint.height())
+
+    def paintEvent(self, event: QPaintEvent) -> None:  # noqa: N802 (Qt naming convention)
+        rectangle = self.contentsRect()
+        shown = self.fontMetrics().elidedText(self.text(), Qt.TextElideMode.ElideRight, rectangle.width())
+        # Drawing through the style keeps the palette, style sheet color and
+        # disabled look that QLabel's own painting would have used.
+        self.style().drawItemText(
+            QPainter(self),
+            rectangle,
+            self.alignment().value,
+            self.palette(),
+            self.isEnabled(),
+            shown,
+            self.foregroundRole(),
+        )
+
+
+def two_label_button(label: str, shift_label: str, shift_held: bool) -> QPushButton:
+    """Build a row button whose wording depends on whether Shift is held.
+
+    The button is given the width its longer label needs, so pressing or
+    releasing Shift changes the wording without resizing or moving anything.
+    """
+    button = QPushButton(shift_label)
+    width = button.sizeHint().width()
+    button.setText(label)
+    width = max(width, button.sizeHint().width())
+    button.setText(shift_label if shift_held else label)
+    button.setFixedWidth(width)
+    return button
+
+
+def use_viewport_width(scroll: QScrollArea, container: QWidget) -> None:
+    """Keep a scrolling list exactly as wide as its viewport.
+
+    With the default policy the list grows to fit its widest row and gains a
+    horizontal scroll range. Ignoring the rows' preferred width makes the
+    scroll area hand the list the viewport's width, and the rows shorten their
+    text to fit (see :class:`ElidedLabel`). Vertical scrolling is unaffected.
+    """
+    container.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+    scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
 
 
 class TaskDialog(QDialog):
@@ -273,7 +334,7 @@ class TaskRow(QFrame):
         shift_held: bool,
         on_edit: Callable[[Task], None],
         on_close: Callable[[Task], None],
-        on_defer: Callable[[Task], None],
+        on_dismiss: Callable[[Task], None],
         on_add_subtask: Callable[[Task], None],
         on_add_successor: Callable[[Task], None],
         on_toggle_star: Callable[[Task], None],
@@ -321,14 +382,18 @@ class TaskRow(QFrame):
             )
             star.clicked.connect(lambda: on_toggle_star(task))
             layout.addWidget(star)
-        title = QLabel(task.title)
+        # The name and the dependency cues contain task names of any length,
+        # so they are the parts of a row that give way when it is too narrow.
+        title = ElidedLabel(task.title)
+        title.setObjectName("task-title")
+        title.setToolTip(task.title)
         title_font = title.font()
         title_font.setBold(True)
         title.setFont(title_font)
         title.installEventFilter(self)
         layout.addWidget(title, 1)
         if predecessor_title is not None:
-            dependency = QLabel(f"after: {predecessor_title}")
+            dependency = ElidedLabel(f"after: {predecessor_title}")
             dependency.setObjectName("dependency-indicator")
             dependency.setStyleSheet("color: #477795; font-weight: 600;")
             dependency.setToolTip(f"Successor task: complete {predecessor_title} first")
@@ -336,7 +401,7 @@ class TaskRow(QFrame):
             layout.addWidget(dependency)
         if occurrence_predecessor_at is not None:
             previous = occurrence_predecessor_at.astimezone().strftime("%Y-%m-%d %H:%M")
-            dependency = QLabel(f"after: previous occurrence · {previous}")
+            dependency = ElidedLabel(f"after: previous occurrence · {previous}")
             dependency.setObjectName("dependency-indicator")
             dependency.setStyleSheet("color: #477795; font-weight: 600;")
             dependency.setToolTip("Successor occurrence: complete the previous occurrence first")
@@ -344,7 +409,7 @@ class TaskRow(QFrame):
             layout.addWidget(dependency)
         if successor_titles:
             successors = ", ".join(successor_titles)
-            dependency = QLabel(f"unlocks: {successors}")
+            dependency = ElidedLabel(f"unlocks: {successors}")
             dependency.setObjectName("dependency-indicator")
             dependency.setStyleSheet("color: #477795; font-weight: 600;")
             dependency.setToolTip(f"Predecessor task for: {successors}")
@@ -366,23 +431,36 @@ class TaskRow(QFrame):
             layout.addWidget(notes)
 
         if not task.is_active:
-            status = QLabel("completed" if task.completed_at is not None else "deleted")
+            if task.completed_at is not None:
+                status_text = "completed"
+            else:
+                # A task closed with Won't do is stored like a deleted one,
+                # with a flag that keeps the two apart.
+                status_text = "won't do" if task.wont_do else "deleted"
+            status = QLabel(status_text)
+            status.setObjectName("task-status")
             status.setStyleSheet("color: #9aa0a6;")
             layout.addWidget(status)
             return
 
-        close = QPushButton("Delete occurrence" if shift_held and task.is_repeating else "Delete" if shift_held else "Complete")
+        # Every button is as wide as the longer of its two labels, so holding
+        # Shift rewords the buttons without resizing or shifting them.
+        close = two_label_button("Complete", "Delete occurrence" if task.is_repeating else "Delete", shift_held)
+        close.setObjectName("task-close")
         close.clicked.connect(lambda: on_close(task))
         layout.addWidget(close)
-        if task.is_repeating:
-            defer_label = "Move occurrence to midnight" if shift_held else "Move occurrence +1 hour"
-        else:
-            defer_label = "Next midnight" if shift_held else "+1 hour"
-        defer = QPushButton(defer_label)
-        defer.clicked.connect(lambda: on_defer(task))
-        layout.addWidget(defer)
+        dismiss = two_label_button("Already done", "Won't do", shift_held)
+        dismiss.setObjectName("task-dismiss")
+        dismiss.setToolTip(
+            "Close this task as something you decided not to do"
+            if shift_held
+            else "Check this task off quietly, without the sound or the image offer"
+        )
+        dismiss.clicked.connect(lambda: on_dismiss(task))
+        layout.addWidget(dismiss)
         if not task.is_repeating:
-            add_related = QPushButton("Add successor" if shift_held else "Add subtask")
+            add_related = two_label_button("Add subtask", "Add successor", shift_held)
+            add_related.setObjectName("task-add-related")
             add_related.clicked.connect(
                 lambda: on_add_successor(task) if shift_held else on_add_subtask(task)
             )
@@ -407,7 +485,9 @@ class CompletedHistoryRow(QFrame):
         self.setFrameShape(QFrame.Shape.StyledPanel)
         layout = QHBoxLayout(self)
         layout.setContentsMargins(10, 8, 10, 8)
-        title = QLabel(task.title)
+        title = ElidedLabel(task.title)
+        title.setObjectName("task-title")
+        title.setToolTip(task.title)
         title_font = title.font()
         title_font.setBold(True)
         title.setFont(title_font)
@@ -455,6 +535,8 @@ class CompletedHistoryWindow(QWidget):
         self.task_layout = QVBoxLayout(self.task_container)
         self.task_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
         scroll.setWidget(self.task_container)
+        use_viewport_width(scroll, self.task_container)
+        self.task_scroll = scroll
         layout.addWidget(scroll, 1)
         self.refresh()
 
@@ -571,7 +653,7 @@ class SpoonfeedWindow(QMainWindow):
         history.clicked.connect(self.open_completed_history)
         header.addWidget(history)
         layout.addLayout(header)
-        layout.addWidget(QLabel("Double-click a task to edit. Hold Shift for Delete, Next midnight, and Add successor actions."))
+        layout.addWidget(QLabel("Double-click a task to edit. Hold Shift for Delete, Won't do, and Add successor actions."))
 
         view_bar = QHBoxLayout()
         view_bar.addWidget(QLabel("View as of"))
@@ -624,6 +706,8 @@ class SpoonfeedWindow(QMainWindow):
         self.task_layout = QVBoxLayout(self.task_container)
         self.task_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
         scroll.setWidget(self.task_container)
+        use_viewport_width(scroll, self.task_container)
+        self.task_scroll = scroll
         layout.addWidget(scroll, 1)
 
     def _setup_check_off_sound(self) -> None:
@@ -834,7 +918,7 @@ class SpoonfeedWindow(QMainWindow):
                         self.shift_held,
                         self.open_edit,
                         self.close_task,
-                        self.defer_task,
+                        self.dismiss_task,
                         self.open_create,
                         self.open_create_successor,
                         self.toggle_star,
@@ -965,33 +1049,51 @@ class SpoonfeedWindow(QMainWindow):
             self.refresh()
 
     def close_task(self, task: Task) -> None:
-        if self.shift_held:
-            if task.is_repeating and task.occurrence_at is not None:
-                self.store.delete_occurrence(task.id, task.occurrence_at)
+        """Handle a row's first button: Complete, or Delete while Shift is held."""
+        try:
+            if self.shift_held:
+                if task.is_repeating and task.occurrence_at is not None:
+                    self.store.delete_occurrence(task.id, task.occurrence_at)
+                else:
+                    self.store.delete_task(task.id)
             else:
-                self.store.delete_task(task.id)
-        else:
-            self.store.complete_task(task.id, occurrence_at=task.occurrence_at)
-            self.play_check_off_sound()
-            self.last_check_off_at = utc_now()
-            self.image_prompt_used = False
+                self.store.complete_task(task.id, occurrence_at=task.occurrence_at)
+                self.play_check_off_sound()
+                self.last_check_off_at = utc_now()
+                self.image_prompt_used = False
+        except ValueError as error:
+            self._warn_could_not_close(error)
+            return
         self.refresh()
+
+    def dismiss_task(self, task: Task) -> None:
+        """Handle a row's second button: Already done, or Won't do with Shift.
+
+        Already done checks the task off like Complete but without ceremony:
+        no sound, and no calming-image offer. Won't do closes the task the way
+        Delete does. The store records which button was used in both cases.
+        On a repeating task either one acts on the single occurrence shown.
+        """
+        try:
+            if self.shift_held:
+                if task.is_repeating and task.occurrence_at is not None:
+                    self.store.delete_occurrence(task.id, task.occurrence_at, wont_do=True)
+                else:
+                    self.store.delete_task(task.id, wont_do=True)
+            else:
+                self.store.complete_task(task.id, occurrence_at=task.occurrence_at, already_done=True)
+        except ValueError as error:
+            self._warn_could_not_close(error)
+            return
+        self.refresh()
+
+    def _warn_could_not_close(self, error: ValueError) -> None:
+        """Explain a refused close, such as a parent with open subtasks."""
+        QMessageBox.warning(self, "Could not close task", str(error))
 
     def toggle_star(self, task: Task) -> None:
         """Toggle this task or recurring occurrence's star for the current day."""
         self.store.toggle_star(task.id, occurrence_at=task.occurrence_at)
-        self.refresh()
-
-    def defer_task(self, task: Task) -> None:
-        view_time = self._view_as_of_time()
-        target = next_local_midnight(view_time) if self.shift_held else view_time + timedelta(hours=1)
-        try:
-            self.store.defer_task(task.id, target, occurrence_at=task.occurrence_at)
-        except ValueError as error:
-            # Match the edit dialog's feedback when an active deadline blocks
-            # a button action instead of leaking the error out of Qt's slot.
-            QMessageBox.warning(self, "Could not defer task", str(error))
-            return
         self.refresh()
 
     def closeEvent(self, event: QEvent) -> None:  # noqa: N802 (Qt naming convention)
