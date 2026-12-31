@@ -12,7 +12,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtWidgets import QApplication, QDialog, QLabel, QMessageBox, QPushButton, QToolButton, QWidget
 from PySide6.QtCore import QDateTime, QEvent, QMimeData, QModelIndex, QPoint, QPointF, QSettings, Qt, QUrl
-from PySide6.QtGui import QDragEnterEvent, QDragMoveEvent, QDropEvent, QMouseEvent, QPalette, QPixmap
+from PySide6.QtGui import QColor, QDragEnterEvent, QDragMoveEvent, QDropEvent, QMouseEvent, QPalette, QPixmap
 from PySide6.QtTest import QTest
 from unittest.mock import patch
 
@@ -29,6 +29,7 @@ from spoonfeed.native import (
     TagsDialog,
     TaskDialog,
     TaskRow,
+    quiet_text_style,
     previous_local_midnight,
     run,
     startup_database,
@@ -1392,6 +1393,48 @@ class NativeWindowTests(unittest.TestCase):
                 QTest.mouseDClick(label, Qt.MouseButton.LeftButton)
             start.assert_not_called()
             edit.assert_called_once()
+
+    def test_repeating_rows_say_just_repeats_in_a_colour_that_suits_the_theme(self) -> None:
+        def dark_palette() -> QPalette:
+            palette = QPalette()
+            palette.setColor(QPalette.ColorRole.Window, QColor(30, 30, 30))
+            palette.setColor(QPalette.ColorRole.WindowText, QColor(230, 230, 230))
+            palette.setColor(QPalette.ColorRole.Mid, QColor(60, 60, 60))
+            return palette
+
+        light = QPalette()
+        light.setColor(QPalette.ColorRole.Window, QColor(240, 240, 240))
+        light.setColor(QPalette.ColorRole.WindowText, QColor(0, 0, 0))
+        # Light theme: unchanged. Dark theme: clearly lighter than the mid
+        # grey it used to be, yet still quieter than ordinary text.
+        self.assertEqual(quiet_text_style(light), "color: palette(mid);")
+        dark_style = quiet_text_style(dark_palette())
+        colour = QColor(dark_style.removeprefix("color: ").removesuffix(";"))
+        self.assertTrue(colour.isValid())
+        self.assertGreater(colour.lightness(), 140)
+        self.assertLess(colour.lightness(), 230)
+
+        with TemporaryDirectory() as directory:
+            window = SpoonfeedWindow(Path(directory) / "tasks.db")
+            self.addCleanup(window.close)
+            start = utc_now().replace(microsecond=0) - timedelta(minutes=5)
+            window.store.create_task(
+                "Recurring", repeat_interval_seconds=3_600, repeat_start_at=start, created_at=start
+            )
+            window.refresh()
+            label = self._visible_rows(window)[0].findChild(QLabel, "task-repeats")
+            self.assertEqual(label.text(), "repeats")
+            # The time is no longer on the row, so the tooltip carries it.
+            self.assertIn(start.astimezone().strftime("%Y-%m-%d %H:%M"), label.toolTip())
+            self.assertEqual(label.styleSheet(), quiet_text_style(window.palette()))
+
+            # In a dark theme the row picks the lighter colour.
+            original = QApplication.palette()
+            self.addCleanup(QApplication.setPalette, original)
+            QApplication.setPalette(dark_palette())
+            window.refresh()
+            label = self._visible_rows(window)[0].findChild(QLabel, "task-repeats")
+            self.assertEqual(label.styleSheet(), dark_style)
 
     def test_long_task_names_are_cut_short_instead_of_scrolling_sideways(self) -> None:
         with TemporaryDirectory() as directory:
