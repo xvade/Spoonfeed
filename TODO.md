@@ -77,6 +77,25 @@
   focused on UX polish, migrations, and expanded test scenarios rather than
   changing the established task rules.
 
+## How repeating occurrences are computed
+
+- `TaskStore._visible_occurrences` numbers a series' due occurrences from 0
+  and turns the stored completed/deleted rows into sorted indexes
+  (`occurrence_index`, with its answers remembered per series in
+  `_ScheduleIndexes` because they depend only on the schedule). The open
+  occurrences are the gaps between those
+  indexes: the list shows the first of each gap, and **Show successor tasks**
+  shows every one. Nothing visits each occurrence since the series began, so
+  the cost follows the number of stored rows and of rows shown, not the age of
+  the series or the length of its interval.
+- This replaced a loop over every occurrence from the series start. The rules
+  did not change: `walk_every_occurrence` in `tests/test_store.py` is that loop
+  kept as a reference, and a randomized test compares it with the store.
+- Still proportional to its output: **Show successor tasks** lists every open
+  occurrence, so a short-interval series that was left untouched for a long
+  time produces a very long list there. Changing that would change what the
+  view shows, so it was left alone.
+
 ## Useful implementation details
 
 - `TaskStore.list_visible(now)` is the current source of truth for default
