@@ -666,6 +666,27 @@ class TagHistoryDialog(QDialog):
         layout.addWidget(buttons)
 
 
+def quiet_text_style(palette: QPalette) -> str:
+    """Return the style sheet for text that should stay in the background.
+
+    In a light theme that is the palette's own mid grey. In a dark theme the
+    same role is a dark grey that all but disappears into the background, so
+    the colour is instead taken most of the way from the background to the
+    normal text colour.
+    """
+    background = palette.color(QPalette.ColorRole.Window)
+    if background.lightness() >= 128:
+        return "color: palette(mid);"
+    text = palette.color(QPalette.ColorRole.WindowText)
+    share = 0.65  # Of the text colour; the rest is background.
+    blend = QColor(
+        round(text.red() * share + background.red() * (1 - share)),
+        round(text.green() * share + background.green() * (1 - share)),
+        round(text.blue() * share + background.blue() * (1 - share)),
+    )
+    return f"color: {blend.name()};"
+
+
 class TaskListContainer(QWidget):
     """The widget holding the task rows, which a dragged row can be dropped on.
 
@@ -811,9 +832,12 @@ class TaskRow(QFrame):
             layout.addWidget(dependency)
         if task.is_repeating and task.occurrence_at is not None:
             occurrence = task.occurrence_at.astimezone().strftime("%Y-%m-%d %H:%M")
-            schedule = QLabel(f"repeats · {occurrence}")
-            schedule.setStyleSheet("color: palette(mid);")
-            schedule.setToolTip("This is one occurrence of a repeating task")
+            # Just the word: the time this occurrence was scheduled for is
+            # in the tooltip, for telling two occurrences apart.
+            schedule = QLabel("repeats")
+            schedule.setObjectName("task-repeats")
+            schedule.setStyleSheet(quiet_text_style(self.palette()))
+            schedule.setToolTip(f"This is one occurrence of a repeating task, scheduled for {occurrence}")
             schedule.installEventFilter(self)
             layout.addWidget(schedule)
         if task.notes:
@@ -943,7 +967,7 @@ class CompletedHistoryRow(QFrame):
         layout.addWidget(title, 1)
         if task.is_repeating and task.occurrence_at is not None:
             occurrence = QLabel(f"occurrence · {task.occurrence_at.astimezone().strftime('%Y-%m-%d %H:%M')}")
-            occurrence.setStyleSheet("color: palette(mid);")
+            occurrence.setStyleSheet(quiet_text_style(self.palette()))
             layout.addWidget(occurrence)
         if task.notes:
             notes = QLabel("notes")

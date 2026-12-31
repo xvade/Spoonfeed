@@ -4,6 +4,14 @@
 
 Newest first at the top, then roughly in the order the features were added.
 
+- A repeating occurrence's row now says just "repeats" (it used to add the
+  occurrence's time, which moved to the tooltip), and that text is lighter in
+  a dark theme, as xvade asked on 2026-12-31. `quiet_text_style` in
+  `native.py` picks the colour: the palette's mid grey in a light theme, as
+  before, and a blend of text and background colour in a dark one, where mid
+  grey is nearly invisible. The "occurrence · time" text in the checked-off
+  history window uses it too. Other dim row text ("notes", "after: ...",
+  "completed") still has fixed colours chosen for a light theme.
 - Added drag-to-reorder for tasks and tags, as xvade asked on 2026-12-31.
   - Storage: a nullable `position` column on `tasks` and on `tags`, added by
     in-place migration. It stays NULL until something is dragged, and NULL
@@ -241,13 +249,7 @@ Every feature from `PROMPT.md` is implemented. Keep future work focused on UX
 polish, migrations, and expanded test scenarios rather than changing the
 established task rules.
 
-Requested by xvade on 2026-12-31 and not started yet:
-
-- [ ] "change the "repeats at..." text to just "repeats" and make the text
-  color lighter in dark mode".
-
-Everything else xvade requested on 2026-12-31 is done; see the top of this
-file.
+Everything xvade requested on 2026-12-31 is done; see the top of this file.
 
 Known follow-ups found while reading the code, none of them started:
 
