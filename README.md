@@ -18,11 +18,28 @@ python3 -m venv .venv
 .venv/bin/python app.py
 ```
 
-This opens Spoonfeed as a native desktop window and creates `spoonfeed.db` if
-it does not already exist. The database path is relative to the directory the
-command is run from, so run it from the project root, as above, to keep using
-the same database. The file is intentionally ignored by Git because it contains
-local task data.
+This opens Spoonfeed as a native desktop window.
+
+### Choosing the database
+
+All tasks live in one SQLite file. Which file is open is shown in the window
+title, and the **Database** button's tooltip gives its full path.
+
+- Until you choose one, Spoonfeed uses `spoonfeed.db` in the directory the
+  command is run from, creating it if needed. Run from the project root, as
+  above, to keep using the same file. Git ignores it because it holds local
+  task data.
+- **Database → Open database…** switches to an existing Spoonfeed database, and
+  **Database → New database…** creates an empty one under a name you give.
+  Either choice is remembered and used at the next launch, wherever the app is
+  started from. If the remembered file has gone missing, Spoonfeed says so and
+  opens the default instead of quietly starting an empty database.
+- `.venv/bin/python app.py path/to/tasks.db` opens that file for one launch
+  without changing what is remembered.
+
+Spoonfeed only opens files that are new, empty, or already Spoonfeed databases,
+and it never replaces an existing file. Undo history does not carry over when
+you switch databases.
 
 The `hero.m4a` in the project root plays whenever a task is completed; replace
 the file to change the sound, or remove it for silence.

@@ -2,6 +2,7 @@
 
 import os
 from datetime import timedelta
+import sqlite3
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -10,12 +11,14 @@ import unittest
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtWidgets import QApplication, QDialog, QLabel, QPushButton, QToolButton, QWidget
-from PySide6.QtCore import QDateTime, Qt, QUrl
+from PySide6.QtCore import QDateTime, QSettings, Qt, QUrl
 from PySide6.QtGui import QPalette, QPixmap
 from PySide6.QtTest import QTest
 from unittest.mock import patch
 
 from spoonfeed.native import (
+    DATABASE_SETTING,
+    DEFAULT_DATABASE_PATH,
     PROJECT_ROOT,
     CompletedHistoryWindow,
     ElidedLabel,
@@ -23,6 +26,8 @@ from spoonfeed.native import (
     TaskDialog,
     TaskRow,
     previous_local_midnight,
+    run,
+    startup_database,
 )
 from spoonfeed.store import Task, utc_now
 
@@ -47,13 +52,20 @@ class NativeWindowTests(unittest.TestCase):
             self.assertIsNone(silent.check_off_player)
             silent.play_check_off_sound()  # Must be harmless without a player.
 
-            with patch("spoonfeed.native.CHECK_OFF_SOUND_PATH", PROJECT_ROOT / "hero.m4a"):
+            # Stand-ins for the Qt audio classes: the real ones would start
+            # decoding the file in the background and log about it.
+            with (
+                patch("spoonfeed.native.CHECK_OFF_SOUND_PATH", PROJECT_ROOT / "hero.m4a"),
+                patch("spoonfeed.native.QMediaPlayer") as player_class,
+                patch("spoonfeed.native.QAudioOutput"),
+            ):
                 audible = SpoonfeedWindow(Path(directory) / "audible.db")
             self.addCleanup(audible.close)
-            self.assertIsNotNone(audible.check_off_player)
-            # Drop the source again so the file is not decoded once a later
-            # test lets the event loop run.
-            audible.check_off_player.setSource(QUrl())
+            player = player_class.return_value
+            self.assertIs(audible.check_off_player, player)
+            player.setSource.assert_called_once_with(QUrl.fromLocalFile(str(PROJECT_ROOT / "hero.m4a")))
+            audible.play_check_off_sound()
+            player.play.assert_called_once_with()
 
     def test_window_shows_visible_task_rows(self) -> None:
         with TemporaryDirectory() as directory:
@@ -61,9 +73,167 @@ class NativeWindowTests(unittest.TestCase):
             window.store.create_task("Native task")
             window.refresh()
 
-            self.assertEqual(window.windowTitle(), "Spoonfeed")
+            self.assertEqual(window.windowTitle(), "Spoonfeed — tasks.db")
             self.assertEqual(window.task_layout.count(), 1)
             window.close()
+
+    @staticmethod
+    def _settings(directory: str) -> QSettings:
+        """Settings kept in a temporary file instead of the user's own."""
+        return QSettings(str(Path(directory) / "settings.ini"), QSettings.Format.IniFormat)
+
+    def test_open_database_switches_files_and_remembers_the_choice(self) -> None:
+        with TemporaryDirectory() as directory:
+            settings = self._settings(directory)
+            first_path = Path(directory) / "first.db"
+            second_path = Path(directory) / "second.db"
+            window = SpoonfeedWindow(first_path, settings)
+            self.addCleanup(window.close)
+            window.store.create_task("In the first database")
+            window.refresh()
+            window.open_completed_history()
+            self.assertIsNotNone(window.completed_history_window)
+
+            self.assertTrue(window.open_database(second_path))
+
+            self.assertEqual(self._visible_rows(window), [])
+            self.assertEqual(window.windowTitle(), "Spoonfeed — second.db")
+            self.assertIn(str(second_path.resolve()), window.database_button.toolTip())
+            self.assertEqual(settings.value(DATABASE_SETTING), str(second_path.resolve()))
+            self.assertTrue(second_path.is_file())
+            # The switch starts a fresh undo history; the old database's
+            # changes cannot be undone into the new one.
+            self.assertFalse(window.store.can_undo)
+            window.store.create_task("In the second database")
+
+            self.assertTrue(window.open_database(first_path))
+            self.assertEqual([row.task.title for row in self._visible_rows(window)], ["In the first database"])
+
+    def test_open_database_refuses_other_files_and_keeps_the_current_one(self) -> None:
+        with TemporaryDirectory() as directory:
+            settings = self._settings(directory)
+            window = SpoonfeedWindow(Path(directory) / "tasks.db", settings)
+            self.addCleanup(window.close)
+            window.store.create_task("Still here")
+            window.refresh()
+            notes = Path(directory) / "notes.txt"
+            notes.write_text("Not a database, and longer than a database header would be. " * 4)
+            foreign = Path(directory) / "foreign.db"
+            connection = sqlite3.connect(foreign)
+            connection.execute("CREATE TABLE recipes (name TEXT)")
+            connection.commit()
+            connection.close()
+            before = (notes.read_bytes(), foreign.read_bytes())
+
+            for refused in (notes, foreign, Path(directory) / "missing-folder" / "tasks.db"):
+                with patch("spoonfeed.native.QMessageBox.warning") as warning:
+                    self.assertFalse(window.open_database(refused))
+                warning.assert_called_once()
+                self.assertEqual(warning.call_args.args[1], "Could not open database")
+
+            self.assertEqual((notes.read_bytes(), foreign.read_bytes()), before)
+            self.assertEqual(window.database_path, Path(directory) / "tasks.db")
+            self.assertIsNone(settings.value(DATABASE_SETTING))
+            self.assertEqual([row.task.title for row in self._visible_rows(window)], ["Still here"])
+            # The store is still the open, working one.
+            window.store.create_task("And still usable")
+
+    def test_database_menu_opens_an_existing_file_or_creates_a_new_one(self) -> None:
+        with TemporaryDirectory() as directory:
+            window = SpoonfeedWindow(Path(directory) / "tasks.db")
+            self.addCleanup(window.close)
+            self.assertEqual(
+                [action.text() for action in window.database_button.menu().actions()],
+                ["Open database…", "New database…"],
+            )
+            other = Path(directory) / "other.db"
+            fresh = Path(directory) / "fresh.db"
+
+            # Cancelling either file panel changes nothing.
+            with patch("spoonfeed.native.QFileDialog.getOpenFileName", return_value=("", "")):
+                window.choose_existing_database()
+            with patch("spoonfeed.native.QFileDialog.getSaveFileName", return_value=("", "")):
+                window.choose_new_database()
+            self.assertEqual(window.database_path, Path(directory) / "tasks.db")
+
+            with patch("spoonfeed.native.QFileDialog.getSaveFileName", return_value=(str(other), "")):
+                window.choose_new_database()
+            self.assertEqual(window.database_path, other.resolve())
+            window.store.create_task("Kept")
+
+            with patch("spoonfeed.native.QFileDialog.getSaveFileName", return_value=(str(fresh), "")):
+                window.choose_new_database()
+            self.assertEqual(window.database_path, fresh.resolve())
+
+            # "New" never replaces a file that is already there.
+            with (
+                patch("spoonfeed.native.QFileDialog.getSaveFileName", return_value=(str(other), "")),
+                patch("spoonfeed.native.QMessageBox.warning") as warning,
+            ):
+                window.choose_new_database()
+            warning.assert_called_once()
+            self.assertEqual(window.database_path, fresh.resolve())
+
+            with patch("spoonfeed.native.QFileDialog.getOpenFileName", return_value=(str(other), "")):
+                window.choose_existing_database()
+            window.refresh()
+            self.assertEqual([row.task.title for row in self._visible_rows(window)], ["Kept"])
+
+    def test_startup_uses_the_argument_then_the_remembered_database_then_the_default(self) -> None:
+        with TemporaryDirectory() as directory:
+            settings = self._settings(directory)
+            remembered = Path(directory) / "remembered.db"
+
+            self.assertEqual(startup_database(None, settings), (DEFAULT_DATABASE_PATH, None))
+            self.assertEqual(startup_database(None, None), (DEFAULT_DATABASE_PATH, None))
+
+            settings.setValue(DATABASE_SETTING, str(remembered))
+            # Remembered but missing: say so and fall back, without creating it.
+            path, notice = startup_database(None, settings)
+            self.assertEqual(path, DEFAULT_DATABASE_PATH)
+            self.assertIn(str(remembered), notice)
+            self.assertFalse(remembered.exists())
+
+            remembered.touch()
+            self.assertEqual(startup_database(None, settings), (remembered, None))
+
+            # A command-line path wins for the launch and is not remembered.
+            self.assertEqual(startup_database("elsewhere.db", settings), (Path("elsewhere.db"), None))
+            self.assertEqual(settings.value(DATABASE_SETTING), str(remembered))
+
+            remembered.write_text("This stopped being a database some time ago. " * 8)
+            path, notice = startup_database(None, settings)
+            self.assertEqual(path, DEFAULT_DATABASE_PATH)
+            self.assertIn("not a database file", notice)
+
+    def test_run_opens_the_database_named_on_the_command_line(self) -> None:
+        with TemporaryDirectory() as directory:
+            settings = self._settings(directory)
+            database = Path(directory) / "named.db"
+            opened: list[SpoonfeedWindow] = []
+
+            def remember_window(*arguments: object) -> SpoonfeedWindow:
+                opened.append(SpoonfeedWindow(*arguments))  # type: ignore[arg-type]
+                return opened[-1]
+
+            with (
+                patch("spoonfeed.native.SpoonfeedWindow", side_effect=remember_window),
+                patch("spoonfeed.native.QApplication.exec", return_value=0),
+            ):
+                self.assertEqual(run(["app.py", str(database)], settings), 0)
+            self.addCleanup(opened[0].close)
+            self.assertEqual(opened[0].database_path, database)
+            self.assertIs(opened[0].settings, settings)
+            self.assertIsNone(settings.value(DATABASE_SETTING))
+
+            # A path that cannot be opened is reported, and the app exits.
+            with (
+                patch("spoonfeed.native.QMessageBox.critical") as critical,
+                patch("spoonfeed.native.QApplication.exec") as event_loop,
+            ):
+                self.assertEqual(run(["app.py", str(Path(directory) / "missing" / "x.db")], settings), 2)
+            critical.assert_called_once()
+            event_loop.assert_not_called()
 
     def test_task_star_toggles_from_outline_to_yellow_fill(self) -> None:
         with TemporaryDirectory() as directory:

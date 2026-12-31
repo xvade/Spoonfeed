@@ -1172,3 +1172,41 @@ class TaskStore:
             predecessor_id=row["predecessor_id"],
             due_at=from_storage(row["due_at"]),
         )
+
+
+# The columns every Spoonfeed ``tasks`` table has had since its first version.
+# Later columns are added on open by ``TaskStore._create_schema``.
+_CORE_TASK_COLUMNS = frozenset({"id", "title", "notes", "created_at", "defer_at", "completed_at", "deleted_at"})
+
+
+def check_database_file(database_path: str | Path) -> None:
+    """Raise ``ValueError`` unless the path can serve as a Spoonfeed database.
+
+    Opening a database creates Spoonfeed's tables in it and adds any columns
+    it lacks, which must not happen to some other program's file. Callers that
+    let the user pick a file run this first. It only reads.
+
+    Accepted: a path where no file exists yet, inside an existing folder (a
+    new database will be created there); an empty file or a database without
+    tables; and a database that already holds Spoonfeed's ``tasks`` table.
+    The message of the raised error is written for the user.
+    """
+    path = Path(database_path)
+    if not path.exists():
+        if not path.parent.is_dir():
+            raise ValueError(f"The folder {path.parent} does not exist.")
+        return
+    if path.is_dir():
+        raise ValueError(f"{path} is a folder, not a database file.")
+    try:
+        # A read-only URI connection cannot create or change the file.
+        connection = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)
+        try:
+            tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+            task_columns = {row[1] for row in connection.execute("PRAGMA table_info(tasks)")}
+        finally:
+            connection.close()
+    except sqlite3.Error as error:
+        raise ValueError(f"{path} is not a database file ({error}).") from error
+    if tables and not _CORE_TASK_COLUMNS <= task_columns:
+        raise ValueError(f"{path} is a database, but not one made by Spoonfeed.")
