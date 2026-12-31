@@ -1,6 +1,8 @@
 # Spoonfeed handoff notes
 
-## Completed in this pass
+## What has been built
+
+Newest first at the top, then roughly in the order the features were added.
 
 - Fixed rescheduled overdue tasks being blocked from deferral by expired due
   dates on completed/deleted subtasks or successors. Both **+1 hour** and manual
@@ -8,17 +10,21 @@
   active related deadlines still apply. Button refusals now show a native
   warning, matching the edit dialog. Storage and offscreen UI regressions cover
   the reschedule/defer sequence and continued active-deadline enforcement.
-- Replaced the unavailable Tk/web fallback with a native PySide6 (Qt) desktop
-  application launched by `app.py`. The dependency is pinned in
-  `requirements.txt` and installed into the local `.venv`.
-- Added SQLite persistence with a deliberately small `tasks` schema:
-  `title`, `notes`, `created_at`, `defer_at`, `completed_at`, and `deleted_at`.
+- The app is a native PySide6 (Qt) desktop application launched by `app.py`.
+  The dependency is pinned in `requirements.txt` and installed into the local
+  `.venv`.
+- Added SQLite persistence. The `tasks` table holds one row per task or
+  repeating series; `completed_occurrences`, `deleted_occurrences`,
+  `deferred_occurrences` and `daily_task_stars` hold per-occurrence and per-day
+  state. `TaskStore._create_schema` is the reference and adds missing columns
+  to older databases in place.
 - Implemented the priority-one daily flow: create (including `N`), visible task
   list ordered by creation time, double-click editing, complete/delete status,
   notes, and both defer shortcuts.
-- Added repeating tasks backed by one series row plus virtual occurrences. A
-  completion applies to one occurrence; edit/delete and series deferral apply
-  to every occurrence, as required by the brief.
+- Added repeating tasks backed by one series row plus virtual occurrences.
+  Completing, Shift-deleting or deferring acts on one occurrence; editing, and
+  **Delete entire series** in the edit dialog, act on the whole series. (The
+  later entries below describe how the per-occurrence actions were introduced.)
 - Added nested subtasks with parent selection and quick creation from a task
   row. The store prevents cycles and repeating-task relationships, hides a child
   with its hidden parent, and blocks parent closure while descendants are open.
@@ -36,8 +42,8 @@
   occurrence completions, bound to Cmd/Ctrl+Z and Cmd/Ctrl+Shift+Z.
 - Added an as-of view bar with successor and recently closed filters, plus due
   dates with recursive deadline validation for parent-child and dependency paths.
-- Added lifecycle tests in `tests/test_store.py`, an offscreen native GUI smoke
-  test, and a runnable README.
+- Added lifecycle tests in `tests/test_store.py`, offscreen native GUI tests in
+  `tests/test_native.py`, and a runnable README.
 - Added `scripts/migrate_old_db.py`, a non-destructive converter from the
   legacy `old.db` task schema to Spoonfeed's current SQLite format.
 - Added optional completion audio: a root-level `hero.m4a` plays after a task
@@ -71,25 +77,65 @@
   which prevents a prior viewer from blocking the next completion's `D` prompt.
   Confirming the prompt displays an image with a 20% probability.
 
-## Next work, in prompt order
+## Next work
 
-- [x] Every feature from the original prompt is implemented. Keep future work
-  focused on UX polish, migrations, and expanded test scenarios rather than
-  changing the established task rules.
+Every feature from `PROMPT.md` is implemented. Keep future work focused on UX
+polish, migrations, and expanded test scenarios rather than changing the
+established task rules.
+
+Requested by xvade on 2026-12-31, not started:
+
+- [ ] Remove the **+1 hour** / **Next midnight** row button. Put one button in
+  its place that reads **Already done**, and **Won't do** while Shift is held.
+- [ ] Row buttons keep one size whether or not Shift is held: each is always
+  wide enough for either of its two labels.
+- [ ] The task list never scrolls sideways. A task name that does not fit is
+  cut short with "…".
+- [ ] Let the user choose the database file.
+- [ ] Add a tagging system. To start with:
+  - Tags can be created and deleted.
+  - Every task has exactly one tag; "untagged" is itself a tag. (This may
+    change later.)
+  - Each occurrence of a repeating task is tagged separately. The series has a
+    default tag that every occurrence starts with.
+  - The user can filter by a chosen set of tags, which hides every task whose
+    tag is not in the set. A due date overrides this hiding, as it does other
+    hiding.
+
+Known follow-ups found while reading the code, none of them started:
+
+- [ ] Undo/redo stores a full copy of every table for each change
+  (`TaskStore._snapshot`), so memory use grows with the number of changes made
+  in a session times the size of the database. Record a per-change diff, or
+  cap the history.
+- [ ] Toggling a daily star is not an undo step of its own, yet stars are part
+  of each snapshot, so undoing an earlier change also reverts stars toggled
+  since. Either record the toggle or leave stars out of snapshots.
+- [ ] `spoonfeed.db` is opened relative to the working directory (`run` in
+  `spoonfeed/native.py`). Launching from another folder silently starts an
+  empty database there. Resolve the path next to `app.py` or in a per-user data
+  directory, and decide how an existing file is found.
+- [ ] A **View as of** time in the past hides repeating occurrences that were
+  completed after that time: `_visible_occurrences` honours the time of an
+  occurrence's deletion but not of its completion. Ordinary tasks honour both.
+- [ ] **Show recently closed since** lists deleted repeating occurrences but
+  not completed ones; those appear only in the **Checked off since** window.
 
 ## Useful implementation details
 
-- `TaskStore.list_visible(now)` is the current source of truth for default
-  visibility. It intentionally accepts a timestamp already, which will support
-  the future as-of view.
+- `TaskStore.list_visible(now)` is the source of truth for what the main list
+  shows. Its timestamp argument drives the **View as of** picker, and its
+  keyword arguments carry the view bar's successor, recently-closed and energy
+  filters.
 - Records are soft-closed: completed/deleted tasks are retained and only hidden
   by the default query. No destructive SQL delete is used.
 - Timestamp text is ISO-8601 UTC so SQLite's lexical ordering remains
   chronological. `TaskDialog` converts to and from local time for people.
 - Repeating series are not expanded into future database rows. `TaskStore`
-  materializes due virtual occurrences and records only completed occurrences
-  in `completed_occurrences`; this keeps a series finite in SQLite while
-  preserving its infinite-task behavior.
+  materializes due virtual occurrences and stores a row only for an occurrence
+  that was completed, deleted or given its own display time (one table each);
+  this keeps a series finite in SQLite while preserving its infinite-task
+  behavior.
 - The native window uses a one-shot timer for the earliest deferred active task
   so it refreshes when that task becomes eligible to display. This replaces the
   former polling cadence, which could leave a task hidden for nearly a minute.

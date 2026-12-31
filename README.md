@@ -1,13 +1,16 @@
 # Spoonfeed
 
-Spoonfeed is a local-first native task manager written in Python. Its first
-working slice focuses on the quick daily task loop: create tasks, edit their
-details, defer them, complete them, and mark them deleted without losing the
-historical record. The interface uses Qt's native desktop windows and controls.
+Spoonfeed is a local-first native task manager written in Python, meant both
+for day-to-day tasks and for long-running projects. Tasks can be deferred,
+repeated, nested as subtasks, queued behind a predecessor and given a due date.
+Completed and deleted tasks stay in the SQLite database as history. The
+interface uses Qt's native desktop windows and controls.
 
 ## Run it
 
-Create an isolated virtual environment and install the native GUI dependency:
+Spoonfeed needs Python 3.10 to 3.14, the range the pinned PySide6 release
+supports. Create an isolated virtual environment with such an interpreter and
+install the native GUI dependency:
 
 ```sh
 python3 -m venv .venv
@@ -15,11 +18,14 @@ python3 -m venv .venv
 .venv/bin/python app.py
 ```
 
-This opens Spoonfeed as a native desktop window and creates `spoonfeed.db`
-beside the launcher if it does not already exist. The database is intentionally
-ignored by Git because it contains local task data.
+This opens Spoonfeed as a native desktop window and creates `spoonfeed.db` if
+it does not already exist. The database path is relative to the directory the
+command is run from, so run it from the project root, as above, to keep using
+the same database. The file is intentionally ignored by Git because it contains
+local task data.
 
-Place `hero.m4a` in the project root to play it whenever a task is completed.
+The `hero.m4a` in the project root plays whenever a task is completed; replace
+the file to change the sound, or remove it for silence.
 Place calming images in the ignored `.images/` directory. For one minute after
 a check-off, press `D` once to choose whether to display a random image. The
 shortcut remains available even when focus changes as the completed row
@@ -78,17 +84,21 @@ repeat intervals if their old application used a different time unit.
 - Press `T`, or click **Checked off since**, to open the completed-task history
   window. Adjust its datetime to change the lower bound.
 - The main list contains active tasks whose defer time has passed, ordered by
-  creation time.
-- Double-click a task to edit its name, notes, or visibility time.
+  creation time, with subtasks indented under their parent. A task waiting on
+  an open predecessor stays out of the list.
+- Double-click a task to edit its name, notes, low-energy flag, visibility
+  time, repeat schedule, parent, predecessor, or due date.
 - **Complete** stores a completion timestamp and removes the task from the
   default list. Hold Shift to turn it into **Delete**, which instead stores a
   deletion timestamp.
 - **+1 hour** defers the task by an hour. Hold Shift to make it defer until the
   next local midnight.
 - In the task form, select **Repeat task** to set an interval and repeat start.
-  Each due occurrence appears separately; completing or Shift-deleting one
-  affects only that occurrence. Editing any occurrence changes the shared
-  series, and its edit dialog provides **Delete entire series** when needed.
+  Occurrences appear one at a time: the next one shows once it is due and the
+  one before it has been completed or deleted. Completing or Shift-deleting an
+  occurrence affects only that occurrence. Editing any occurrence changes the
+  shared series, and its edit dialog provides **Delete entire series** when
+  needed.
 - Choose a **Parent task** to make a nested subtask. Parents cannot be completed
   or deleted until all descendants are closed; hidden active children are shown
   as a count below the visible child block.

@@ -69,7 +69,7 @@ def previous_local_midnight() -> datetime:
 
 
 class TaskDialog(QDialog):
-    """The shared native create/edit dialog for the properties implemented today."""
+    """The shared native create/edit dialog for every editable task property."""
 
     def __init__(
         self,

@@ -1,4 +1,4 @@
-"""Offscreen smoke test for Spoonfeed's native Qt window."""
+"""Offscreen tests for Spoonfeed's native Qt window, dialogs and shortcuts."""
 
 import os
 from datetime import timedelta
