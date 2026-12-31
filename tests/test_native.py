@@ -10,7 +10,7 @@ import unittest
 # Must be selected before Qt creates its single QApplication instance.
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtWidgets import QApplication, QDialog, QLabel, QPushButton, QToolButton, QWidget
+from PySide6.QtWidgets import QApplication, QDialog, QLabel, QMessageBox, QPushButton, QToolButton, QWidget
 from PySide6.QtCore import QDateTime, QSettings, Qt, QUrl
 from PySide6.QtGui import QPalette, QPixmap
 from PySide6.QtTest import QTest
@@ -20,16 +20,18 @@ from spoonfeed.native import (
     DATABASE_SETTING,
     DEFAULT_DATABASE_PATH,
     PROJECT_ROOT,
+    TAG_LABEL_MAXIMUM_WIDTH,
     CompletedHistoryWindow,
     ElidedLabel,
     SpoonfeedWindow,
+    TagsDialog,
     TaskDialog,
     TaskRow,
     previous_local_midnight,
     run,
     startup_database,
 )
-from spoonfeed.store import Task, utc_now
+from spoonfeed.store import KEEP, Task, utc_now
 
 
 class NativeWindowTests(unittest.TestCase):
@@ -234,6 +236,270 @@ class NativeWindowTests(unittest.TestCase):
                 self.assertEqual(run(["app.py", str(Path(directory) / "missing" / "x.db")], settings), 2)
             critical.assert_called_once()
             event_loop.assert_not_called()
+
+    def test_rows_show_a_tag_menu_once_tags_exist(self) -> None:
+        with TemporaryDirectory() as directory:
+            window = SpoonfeedWindow(Path(directory) / "tasks.db")
+            self.addCleanup(window.close)
+            task = window.store.create_task("Tag me")
+            window.refresh()
+            row = self._visible_rows(window)[0]
+            # With no tags there is nothing to choose, so nothing is shown.
+            self.assertIsNone(row.findChild(QToolButton, "task-tag"))
+
+            work = window.store.create_tag("Work")
+            window.store.create_tag("Home")
+            window.refresh()
+            tag_button = self._visible_rows(window)[0].findChild(QToolButton, "task-tag")
+            self.assertEqual(tag_button.text(), "Untagged")
+            actions = tag_button.menu().actions()
+            self.assertEqual([action.text() for action in actions], ["Untagged", "Home", "Work"])
+            self.assertEqual([action.isChecked() for action in actions], [True, False, False])
+
+            actions[2].trigger()
+
+            self.assertEqual(window.store.get_task(task.id).tag_id, work.id)
+            tag_button = self._visible_rows(window)[0].findChild(QToolButton, "task-tag")
+            self.assertEqual(tag_button.text(), "Work")
+            self.assertEqual([action.isChecked() for action in tag_button.menu().actions()], [False, False, True])
+
+    def test_row_tag_menu_tags_one_repeating_occurrence(self) -> None:
+        with TemporaryDirectory() as directory:
+            window = SpoonfeedWindow(Path(directory) / "tasks.db")
+            self.addCleanup(window.close)
+            now = utc_now()
+            start = now - timedelta(hours=1, minutes=5)
+            work = window.store.create_tag("Work")
+            home = window.store.create_tag("Home")
+            series = window.store.create_task(
+                "Recurring", repeat_interval_seconds=3_600, repeat_start_at=start, created_at=start, tag_id=work.id,
+            )
+            window.show_successors_input.setChecked(True)
+            rows = self._visible_rows(window)
+            self.assertEqual([row.findChild(QToolButton, "task-tag").text() for row in rows], ["Work", "Work"])
+
+            home_action = next(
+                action for action in rows[1].findChild(QToolButton, "task-tag").menu().actions() if action.text() == "Home"
+            )
+            home_action.trigger()
+
+            rows = self._visible_rows(window)
+            self.assertEqual([row.findChild(QToolButton, "task-tag").text() for row in rows], ["Work", "Home"])
+            self.assertEqual(rows[1].task.tag_id, home.id)
+            # The series keeps its default; the edit form starts from it.
+            self.assertEqual(window.store.get_task(series.id).tag_id, work.id)
+            captured: list[dict] = []
+
+            def capture_dialog(*_arguments: object, **options: object) -> TaskDialog:
+                captured.append(options)
+                dialog = TaskDialog(window, rows[1].task, tags=options["tags"], selected_tag_id=options["selected_tag_id"])  # type: ignore[arg-type]
+                dialog.exec = lambda: QDialog.DialogCode.Rejected  # type: ignore[method-assign]
+                return dialog
+
+            with patch("spoonfeed.native.TaskDialog", side_effect=capture_dialog):
+                window.open_edit(rows[1].task)
+            self.assertEqual(captured[0]["selected_tag_id"], work.id)
+
+    def test_task_form_offers_tags_and_saves_the_choice(self) -> None:
+        with TemporaryDirectory() as directory:
+            window = SpoonfeedWindow(Path(directory) / "tasks.db")
+            self.addCleanup(window.close)
+            # Without tags the form has no tag field and changes no tag.
+            # (isHidden, not isVisible: the dialog itself is never shown here.)
+            plain_dialog = TaskDialog(window)
+            self.assertTrue(plain_dialog.tag_input.isHidden())
+            self.assertIs(plain_dialog.selected_tag_id(), KEEP)
+
+            work = window.store.create_tag("Work")
+            home = window.store.create_tag("Home")
+            dialog = TaskDialog(window, tags=window.store.list_tags(), selected_tag_id=home.id)
+            self.assertFalse(dialog.tag_input.isHidden())
+            self.assertEqual(dialog.tag_label.text(), "Tag")
+            self.assertEqual(
+                [dialog.tag_input.itemText(index) for index in range(dialog.tag_input.count())],
+                ["Untagged", "Home", "Work"],
+            )
+            self.assertEqual(dialog.selected_tag_id(), home.id)
+            dialog.repeat_checkbox.setChecked(True)
+            self.assertEqual(dialog.tag_label.text(), "Default tag for each occurrence")
+            dialog.repeat_checkbox.setChecked(False)
+
+            dialog.title_input.setText("Made with a tag")
+            dialog.tag_input.setCurrentIndex(dialog.tag_input.findData(work.id))
+            with (
+                patch("spoonfeed.native.TaskDialog", return_value=dialog),
+                patch.object(dialog, "exec", return_value=QDialog.DialogCode.Accepted),
+            ):
+                window.open_create()
+            created = window.store.list_visible(utc_now())[0]
+            self.assertEqual((created.title, created.tag_id), ("Made with a tag", work.id))
+
+            # Editing through a form that names a tag changes it; a form built
+            # without the tag list leaves it alone.
+            for edit_dialog, expected in (
+                (TaskDialog(window, created, tags=window.store.list_tags(), selected_tag_id=home.id), home.id),
+                (TaskDialog(window, created), home.id),
+                (TaskDialog(window, created, tags=window.store.list_tags(), selected_tag_id=None), None),
+            ):
+                with (
+                    patch("spoonfeed.native.TaskDialog", return_value=edit_dialog),
+                    patch.object(edit_dialog, "exec", return_value=QDialog.DialogCode.Accepted),
+                ):
+                    window.open_edit(created)
+                self.assertEqual(window.store.get_task(created.id).tag_id, expected)
+
+    def test_new_tasks_start_with_a_fitting_tag(self) -> None:
+        with TemporaryDirectory() as directory:
+            window = SpoonfeedWindow(Path(directory) / "tasks.db")
+            self.addCleanup(window.close)
+            work = window.store.create_tag("Work")
+            home = window.store.create_tag("Home")
+            parent = window.store.create_task("Parent", tag_id=work.id)
+
+            self.assertIsNone(window._tag_for_new_task(None))
+            self.assertEqual(window._tag_for_new_task(parent), work.id)
+            window.tag_filter = {home.id}
+            self.assertEqual(window._tag_for_new_task(None), home.id)
+            self.assertEqual(window._tag_for_new_task(parent), work.id)
+            window.tag_filter = {home.id, None}
+            self.assertIsNone(window._tag_for_new_task(None))
+
+    def test_tags_dialog_adds_and_deletes_tags(self) -> None:
+        with TemporaryDirectory() as directory:
+            window = SpoonfeedWindow(Path(directory) / "tasks.db")
+            self.addCleanup(window.close)
+            task = window.store.create_task("Tagged")
+            dialog = TagsDialog(window, window.store)
+
+            def names() -> list[str]:
+                return [dialog.tag_list.item(index).text() for index in range(dialog.tag_list.count())]
+
+            self.assertEqual(names(), ["Untagged"])
+            dialog.tag_list.setCurrentRow(0)
+            self.assertFalse(dialog.delete_button.isEnabled())
+
+            dialog.name_input.setText("Work")
+            QTest.keyClick(dialog.name_input, Qt.Key.Key_Return)
+            self.assertEqual(names(), ["Untagged", "Work"])
+            self.assertEqual(dialog.name_input.text(), "")
+            self.assertEqual([tag.name for tag in window.store.list_tags()], ["Work"])
+            # Return added the tag without also closing the dialog.
+            self.assertNotEqual(dialog.result(), QDialog.DialogCode.Accepted)
+            self.assertTrue(dialog.delete_button.isEnabled())
+
+            for bad_name in ("work", "", "Untagged"):
+                dialog.name_input.setText(bad_name)
+                with patch("spoonfeed.native.QMessageBox.warning") as warning:
+                    dialog.add_tag()
+                warning.assert_called_once()
+            self.assertEqual(names(), ["Untagged", "Work"])
+
+            window.store.set_tag(task.id, window.store.list_tags()[0].id)
+            with patch("spoonfeed.native.QMessageBox.question", return_value=QMessageBox.StandardButton.No):
+                dialog.delete_selected_tag()
+            self.assertEqual(names(), ["Untagged", "Work"])
+            with patch("spoonfeed.native.QMessageBox.question", return_value=QMessageBox.StandardButton.Yes) as question:
+                dialog.delete_selected_tag()
+            self.assertIn("become untagged", question.call_args.args[2])
+            self.assertEqual(names(), ["Untagged"])
+            self.assertEqual(window.store.list_tags(), [])
+            self.assertIsNone(window.store.get_task(task.id).tag_id)
+            self.assertFalse(dialog.delete_button.isEnabled())
+
+    def test_tag_filter_hides_other_tags_but_not_tasks_that_are_due(self) -> None:
+        with TemporaryDirectory() as directory:
+            window = SpoonfeedWindow(Path(directory) / "tasks.db")
+            self.addCleanup(window.close)
+            now = utc_now()
+            work = window.store.create_tag("Work")
+            home = window.store.create_tag("Home")
+            window.store.create_task("Untagged task", created_at=now - timedelta(minutes=4))
+            window.store.create_task("Work task", created_at=now - timedelta(minutes=3), tag_id=work.id)
+            window.store.create_task("Home task", created_at=now - timedelta(minutes=2), tag_id=home.id)
+            window.store.create_task(
+                "Home task that is due", created_at=now - timedelta(minutes=1), tag_id=home.id,
+                defer_at=now - timedelta(minutes=1), due_at=now - timedelta(seconds=1),
+            )
+            window.refresh()
+            self.assertEqual(window.tags_button.text(), "Tags: all…")
+
+            def choose(unchecked: set[str]):
+                """Stand in for the user ticking boxes in the tag dialog."""
+
+                def make_dialog(*arguments: object) -> TagsDialog:
+                    dialog = TagsDialog(*arguments)  # type: ignore[arg-type]
+
+                    def run_dialog() -> QDialog.DialogCode:
+                        for index in range(dialog.tag_list.count()):
+                            item = dialog.tag_list.item(index)
+                            state = Qt.CheckState.Unchecked if item.text() in unchecked else Qt.CheckState.Checked
+                            item.setCheckState(state)
+                        return QDialog.DialogCode.Accepted
+
+                    dialog.exec = run_dialog  # type: ignore[method-assign]
+                    return dialog
+
+                return patch("spoonfeed.native.TagsDialog", side_effect=make_dialog)
+
+            def titles() -> list[str]:
+                return [row.task.title for row in self._visible_rows(window)]
+
+            with choose({"Home", "Untagged"}):
+                window.open_tags()
+            self.assertEqual(window.tag_filter, {work.id})
+            self.assertEqual(window.tags_button.text(), "Tags: 1 of 3…")
+            self.assertEqual(titles(), ["Work task", "Home task that is due"])
+
+            # The dialog reopens with the current choice, and Show all clears it.
+            reopened = TagsDialog(window, window.store, window.tag_filter)
+            states = {
+                reopened.tag_list.item(index).text(): reopened.tag_list.item(index).checkState() == Qt.CheckState.Checked
+                for index in range(reopened.tag_list.count())
+            }
+            self.assertEqual(states, {"Untagged": False, "Home": False, "Work": True})
+            reopened.show_all()
+            self.assertIsNone(reopened.shown_tag_ids())
+
+            # Deleting the only tag left in the filter leaves "show nothing but
+            # what is due"; deleting the rest makes the filter cover every
+            # tag again, which is no filter.
+            with choose({"Home"}):
+                window.open_tags()
+            self.assertEqual(window.tag_filter, {None, work.id})
+            self.assertEqual(titles(), ["Untagged task", "Work task", "Home task that is due"])
+            window.store.delete_tag(home.id)
+            window.refresh()
+            self.assertIsNone(window.tag_filter)
+            self.assertEqual(window.tags_button.text(), "Tags: all…")
+            self.assertEqual(len(titles()), 4)
+
+            # A filter does not follow the window into another database.
+            window.tag_filter = {work.id}
+            window.open_database(Path(directory) / "other.db")
+            self.assertIsNone(window.tag_filter)
+
+    def test_long_tag_names_do_not_bring_back_sideways_scrolling(self) -> None:
+        with TemporaryDirectory() as directory:
+            window = SpoonfeedWindow(Path(directory) / "tasks.db")
+            self.addCleanup(window.close)
+            tag = window.store.create_tag("A tag with a name far longer than any tag ought to have")
+            window.store.create_task("A task name that goes on and on " * 40, tag_id=tag.id)
+            window.refresh()
+            window.resize(window.minimumSizeHint().expandedTo(window.minimumSize()))
+            window.show()
+            QApplication.processEvents()
+
+            row = self._visible_rows(window)[0]
+            tag_button = row.findChild(QToolButton, "task-tag")
+            self.assertTrue(tag_button.text().endswith("…"))
+            self.assertLessEqual(
+                tag_button.fontMetrics().horizontalAdvance(tag_button.text()), TAG_LABEL_MAXIMUM_WIDTH
+            )
+            self.assertIn(tag.name, tag_button.toolTip())
+            self.assertEqual(window.task_scroll.horizontalScrollBar().maximum(), 0)
+            for child_widget in row.findChildren(QWidget):
+                if child_widget.parent() is row:
+                    self.assertLessEqual(child_widget.geometry().right(), row.width())
 
     def test_task_star_toggles_from_outline_to_yellow_fill(self) -> None:
         with TemporaryDirectory() as directory:

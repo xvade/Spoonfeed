@@ -8,7 +8,7 @@ from tempfile import TemporaryDirectory
 from typing import Optional
 import unittest
 
-from spoonfeed.store import TaskStore, check_database_file
+from spoonfeed.store import KEEP, Tag, TaskStore, check_database_file
 
 
 NOW = datetime(2026, 8, 21, 18, 0, tzinfo=timezone.utc)
@@ -289,6 +289,15 @@ class TaskStoreTests(unittest.TestCase):
             [False, False, False, True],
         )
 
+        # The same old database had no tags: its tasks are untagged, and
+        # tagging works on it, including through undo.
+        self.assertEqual([task.tag_id for task in map(migrated.get_task, (1, 2, 3))], [None, None, None])
+        tag = migrated.create_tag("Home")
+        migrated.set_tag(3, tag.id)
+        self.assertEqual(migrated.get_task(3).tag_id, tag.id)
+        self.assertTrue(migrated.undo())
+        self.assertIsNone(migrated.get_task(3).tag_id)
+
     def test_check_database_file_accepts_only_new_empty_or_spoonfeed_files(self) -> None:
         folder = Path(self.directory.name)
         # A database Spoonfeed made, a file that does not exist yet, and an
@@ -325,6 +334,153 @@ class TaskStoreTests(unittest.TestCase):
         self.assertEqual(
             [row[0] for row in foreign.execute("SELECT name FROM sqlite_master WHERE type = 'table'")], ["recipes"]
         )
+
+    def test_tags_are_created_listed_and_deleted(self) -> None:
+        self.assertEqual(self.store.list_tags(), [])
+        work = self.store.create_tag("  Work ")
+        home = self.store.create_tag("home")
+        self.assertEqual(work, Tag(id=work.id, name="Work"))
+        # Alphabetical without regard to case.
+        self.assertEqual(self.store.list_tags(), [home, work])
+
+        for bad_name in ("", "   ", "WORK", "untagged"):
+            with self.subTest(name=bad_name), self.assertRaises(ValueError):
+                self.store.create_tag(bad_name)
+
+        self.store.delete_tag(home.id)
+        self.assertEqual(self.store.list_tags(), [work])
+        with self.assertRaises(ValueError):
+            self.store.delete_tag(home.id)
+        # A deleted tag's name is free again.
+        self.assertEqual(self.store.create_tag("Home").name, "Home")
+
+    def test_every_task_has_one_tag_and_untagged_is_the_default(self) -> None:
+        work = self.store.create_tag("Work")
+        home = self.store.create_tag("Home")
+        plain = self.store.create_task("Plain", created_at=NOW)
+        tagged = self.store.create_task("Tagged", created_at=NOW, tag_id=work.id)
+        self.assertIsNone(plain.tag_id)
+        self.assertEqual(tagged.tag_id, work.id)
+
+        # An edit leaves the tag alone unless it names one; None means untagged.
+        self.assertEqual(self.store.update_task(tagged.id, "Tagged", "", NOW).tag_id, work.id)
+        self.assertEqual(self.store.update_task(tagged.id, "Tagged", "", NOW, tag_id=KEEP).tag_id, work.id)
+        self.assertEqual(self.store.update_task(tagged.id, "Tagged", "", NOW, tag_id=home.id).tag_id, home.id)
+        self.assertIsNone(self.store.update_task(tagged.id, "Tagged", "", NOW, tag_id=None).tag_id)
+
+        self.store.set_tag(plain.id, home.id)
+        self.assertEqual(self.store.get_task(plain.id).tag_id, home.id)
+        self.store.set_tag(plain.id, None)
+        self.assertIsNone(self.store.get_task(plain.id).tag_id)
+
+        missing_tag = home.id + 100
+        with self.assertRaises(ValueError):
+            self.store.set_tag(plain.id, missing_tag)
+        with self.assertRaises(ValueError):
+            self.store.create_task("Bad tag", tag_id=missing_tag)
+        with self.assertRaises(ValueError):
+            self.store.update_task(plain.id, "Plain", "", NOW, tag_id=missing_tag)
+        self.store.complete_task(tagged.id, NOW)
+        with self.assertRaises(ValueError):
+            self.store.set_tag(tagged.id, work.id)
+
+    def test_deleting_a_tag_leaves_its_tasks_untagged_and_undo_restores_both(self) -> None:
+        work = self.store.create_tag("Work")
+        start = NOW - timedelta(hours=1)
+        open_task = self.store.create_task("Open", created_at=NOW, tag_id=work.id)
+        closed_task = self.store.create_task("Closed", created_at=NOW, tag_id=work.id)
+        self.store.complete_task(closed_task.id, NOW)
+        series = self.store.create_task(
+            "Series", repeat_interval_seconds=3_600, repeat_start_at=start, created_at=start
+        )
+        self.store.set_tag(series.id, work.id, occurrence_at=start)
+
+        self.store.delete_tag(work.id)
+
+        self.assertEqual(self.store.list_tags(), [])
+        self.assertIsNone(self.store.get_task(open_task.id).tag_id)
+        self.assertIsNone(self.store.get_task(closed_task.id).tag_id)
+        self.assertEqual([task.tag_id for task in self.store.list_visible(NOW)], [None, None])
+
+        self.assertTrue(self.store.undo())
+        self.assertEqual(self.store.list_tags(), [work])
+        self.assertEqual(self.store.get_task(open_task.id).tag_id, work.id)
+        self.assertEqual(self.store.get_task(closed_task.id).tag_id, work.id)
+        occurrence = next(task for task in self.store.list_visible(NOW) if task.id == series.id)
+        self.assertEqual(occurrence.tag_id, work.id)
+        self.assertTrue(self.store.redo())
+        self.assertEqual(self.store.list_tags(), [])
+
+    def test_repeating_occurrences_start_with_the_series_tag_and_are_tagged_separately(self) -> None:
+        work = self.store.create_tag("Work")
+        home = self.store.create_tag("Home")
+        start = NOW - timedelta(hours=2)
+        hour = timedelta(hours=1)
+        series = self.store.create_task(
+            "Series", repeat_interval_seconds=3_600, repeat_start_at=start, created_at=start, tag_id=work.id
+        )
+
+        def occurrence_tags() -> dict[datetime, object]:
+            listed = self.store.list_visible(NOW, show_successors=True)
+            return {task.occurrence_at: task.tag_id for task in listed}
+
+        # Every occurrence starts with the series' default tag.
+        self.assertEqual(occurrence_tags(), {start: work.id, start + hour: work.id, start + 2 * hour: work.id})
+
+        # Tagging one occurrence changes that occurrence only.
+        self.store.set_tag(series.id, home.id, occurrence_at=start + hour)
+        self.store.set_tag(series.id, None, occurrence_at=start + 2 * hour)
+        self.assertEqual(occurrence_tags(), {start: work.id, start + hour: home.id, start + 2 * hour: None})
+        self.assertEqual(self.store.get_task(series.id).tag_id, work.id)
+
+        # A new default reaches the occurrences that were not tagged themselves.
+        self.store.set_tag(series.id, home.id)
+        self.assertEqual(occurrence_tags(), {start: home.id, start + hour: home.id, start + 2 * hour: None})
+        self.store.update_task(
+            series.id, "Series", "", start, repeat_interval_seconds=3_600, repeat_start_at=start, tag_id=None
+        )
+        self.assertEqual(occurrence_tags(), {start: None, start + hour: home.id, start + 2 * hour: None})
+
+        # A closed occurrence keeps the tag it had.
+        self.store.complete_task(series.id, NOW, occurrence_at=start)
+        self.store.delete_occurrence(series.id, start + hour, NOW)
+        self.assertEqual([task.tag_id for task in self.store.list_completed_since(start)], [None])
+        closed = [task for task in self.store.list_visible(NOW, recent_closed_since=start) if not task.is_active]
+        self.assertEqual([(task.occurrence_at, task.tag_id) for task in closed], [(start + hour, home.id)])
+
+    def test_tag_filter_hides_other_tags_except_tasks_that_are_due(self) -> None:
+        work = self.store.create_tag("Work")
+        home = self.store.create_tag("Home")
+        created = NOW - timedelta(days=1)
+        untagged = self.store.create_task("Untagged", created_at=created)
+        work_task = self.store.create_task("Work task", created_at=created, tag_id=work.id)
+        home_task = self.store.create_task("Home task", created_at=created, tag_id=home.id)
+        due_later = self.store.create_task(
+            "Home, due later", created_at=created, tag_id=home.id, due_at=NOW + timedelta(hours=1)
+        )
+        due_now = self.store.create_task("Home, due now", created_at=created, tag_id=home.id, due_at=NOW)
+        closed_due = self.store.create_task("Home, closed", created_at=created, tag_id=home.id, due_at=NOW)
+        self.store.complete_task(closed_due.id, NOW)
+
+        def shown(tag_ids: object, at: datetime = NOW) -> list[str]:
+            listed = self.store.list_visible(at, tag_ids=tag_ids, recent_closed_since=created)  # type: ignore[arg-type]
+            return [task.title for task in listed]
+
+        everything = ["Untagged", "Work task", "Home task", "Home, due later", "Home, due now", "Home, closed"]
+        self.assertEqual(shown(None), everything)
+        self.assertEqual(shown({None, work.id, home.id}), everything)
+        # Home is filtered out, but the open task that is due stays; the
+        # closed one has nothing left to be late for.
+        self.assertEqual(shown({work.id}), ["Work task", "Home, due now"])
+        self.assertEqual(shown({None}), ["Untagged", "Home, due now"])
+        self.assertEqual(shown(set()), ["Home, due now"])
+        self.assertEqual(shown({home.id}), ["Home task", "Home, due later", "Home, due now", "Home, closed"])
+        # Once the later due date arrives, that task comes back as well.
+        self.assertEqual(
+            shown({work.id}, NOW + timedelta(hours=1)), ["Work task", "Home, due later", "Home, due now"]
+        )
+        self.assertEqual({untagged.tag_id, work_task.tag_id, home_task.tag_id, due_later.tag_id, due_now.tag_id},
+                         {None, work.id, home.id})
 
     def test_next_deferred_time_ignores_closed_and_already_visible_tasks(self) -> None:
         visible = self.store.create_task("Visible", created_at=NOW)
