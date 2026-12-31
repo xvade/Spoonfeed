@@ -14,7 +14,7 @@ from pathlib import Path
 import random
 import sqlite3
 import sys
-from typing import Callable, Optional
+from typing import Callable, Optional, Union
 
 from PySide6.QtCore import QDateTime, QEvent, QObject, QSettings, QSize, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QColor, QCloseEvent, QKeyEvent, QMouseEvent, QPainter, QPaintEvent, QPalette, QPixmap
@@ -32,6 +32,8 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QListWidget,
+    QListWidgetItem,
     QMainWindow,
     QMenu,
     QMessageBox,
@@ -45,7 +47,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .store import Task, TaskStore, check_database_file, utc_now
+from .store import KEEP, UNTAGGED_NAME, Tag, Task, TaskStore, Keep, check_database_file, utc_now
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -58,6 +60,9 @@ DEFAULT_DATABASE_PATH = Path("spoonfeed.db")
 # The settings key under which the picked database is remembered.
 DATABASE_SETTING = "database/path"
 DATABASE_FILE_FILTER = "Spoonfeed databases (*.db);;All files (*)"
+# The widest a tag name is drawn on a task row before it is cut short, so a
+# long name cannot crowd out the task's own name.
+TAG_LABEL_MAXIMUM_WIDTH = 120
 
 
 def local_timezone() -> tzinfo:
@@ -151,7 +156,15 @@ class TaskDialog(QDialog):
         selected_parent_id: Optional[int] = None,
         selected_predecessor_id: Optional[int] = None,
         low_energy: bool = False,
+        tags: Optional[list[Tag]] = None,
+        selected_tag_id: Optional[int] = None,
     ) -> None:
+        """Build the form.
+
+        ``tags`` are the tags to offer and ``selected_tag_id`` the one to
+        start on (``None`` for untagged). The tag field appears only when
+        there are tags to choose from.
+        """
         super().__init__(parent)
         self.setWindowTitle("New task" if task is None else "Edit task")
         self.setModal(True)
@@ -241,6 +254,22 @@ class TaskDialog(QDialog):
                     break
         layout.addWidget(self.predecessor_input)
 
+        self.tag_label = QLabel()
+        layout.addWidget(self.tag_label)
+        self.tag_input = QComboBox()
+        self.tag_input.addItem(UNTAGGED_NAME, None)
+        for tag in tags or []:
+            self.tag_input.addItem(tag.name, tag.id)
+        for index in range(self.tag_input.count()):
+            if self.tag_input.itemData(index) == selected_tag_id:
+                self.tag_input.setCurrentIndex(index)
+                break
+        layout.addWidget(self.tag_input)
+        # Without any tags the only choice would be "Untagged".
+        self.has_tag_choice = bool(tags)
+        self.tag_label.setVisible(self.has_tag_choice)
+        self.tag_input.setVisible(self.has_tag_choice)
+
         self.due_checkbox = QCheckBox("Set due date")
         self.due_checkbox.toggled.connect(lambda enabled: self.due_input.setVisible(enabled))
         layout.addWidget(self.due_checkbox)
@@ -300,6 +329,9 @@ class TaskDialog(QDialog):
         self.parent_input.setEnabled(not repeating)
         if repeating and self.parent_input.currentData() is not None:
             self.parent_input.setCurrentIndex(0)
+        # A series has a default tag; each occurrence can then be given its
+        # own from its row in the task list.
+        self.tag_label.setText("Default tag for each occurrence" if repeating else "Tag")
 
     def _parent_changed(self, _index: int) -> None:
         """Selecting a parent turns a task into a non-repeating child."""
@@ -313,6 +345,10 @@ class TaskDialog(QDialog):
         if selected.tzinfo is None:
             selected = selected.replace(tzinfo=local_timezone())
         return selected.astimezone(timezone.utc)
+
+    def selected_tag_id(self) -> Union[Optional[int], Keep]:
+        """Return the chosen tag, or ``KEEP`` when the form offered no choice."""
+        return self.tag_input.currentData() if self.has_tag_choice else KEEP
 
     def values(self) -> tuple[
         str, str, datetime, Optional[int], Optional[datetime], Optional[int], Optional[int], Optional[datetime], bool
@@ -335,6 +371,128 @@ class TaskDialog(QDialog):
         )
 
 
+class TagsDialog(QDialog):
+    """Create and delete tags, and choose which tags the task list shows.
+
+    Creating and deleting take effect at once, through the store. The filter
+    is only read by the window when the dialog closes; see
+    :meth:`shown_tag_ids`.
+    """
+
+    def __init__(self, parent: QWidget, store: TaskStore, shown_tag_ids: Optional[set[Optional[int]]] = None) -> None:
+        super().__init__(parent)
+        self.store = store
+        self.setWindowTitle("Tags")
+        self.setModal(True)
+        self.setMinimumWidth(360)
+
+        layout = QVBoxLayout(self)
+        explanation = QLabel(
+            "Checked tags are shown in the task list. A task that is due is shown whatever its tag."
+        )
+        explanation.setWordWrap(True)
+        layout.addWidget(explanation)
+
+        self.tag_list = QListWidget()
+        self.tag_list.setObjectName("tag-list")
+        # "Untagged" is the tag of every task without another one, so it can
+        # be filtered like the rest but is not a row that can be deleted.
+        self._add_item(UNTAGGED_NAME, None, shown_tag_ids is None or None in shown_tag_ids)
+        for tag in store.list_tags():
+            self._add_item(tag.name, tag.id, shown_tag_ids is None or tag.id in shown_tag_ids)
+        self.tag_list.currentItemChanged.connect(lambda _current, _previous: self._update_delete_button())
+        layout.addWidget(self.tag_list, 1)
+
+        list_actions = QHBoxLayout()
+        show_all = QPushButton("Show all")
+        show_all.clicked.connect(self.show_all)
+        list_actions.addWidget(show_all)
+        self.delete_button = QPushButton("Delete tag")
+        self.delete_button.setObjectName("delete-tag")
+        self.delete_button.clicked.connect(self.delete_selected_tag)
+        list_actions.addWidget(self.delete_button)
+        list_actions.addStretch()
+        layout.addLayout(list_actions)
+
+        new_tag = QHBoxLayout()
+        self.name_input = QLineEdit()
+        self.name_input.setPlaceholderText("New tag name")
+        self.name_input.returnPressed.connect(self.add_tag)
+        new_tag.addWidget(self.name_input, 1)
+        add = QPushButton("Add tag")
+        add.clicked.connect(self.add_tag)
+        new_tag.addWidget(add)
+        layout.addLayout(new_tag)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        buttons.rejected.connect(self.accept)
+        layout.addWidget(buttons)
+        # Return in the name field must add the tag, not press whichever
+        # button the dialog would otherwise treat as its default.
+        for button in self.findChildren(QPushButton):
+            button.setAutoDefault(False)
+        self._update_delete_button()
+
+    def _add_item(self, name: str, tag_id: Optional[int], shown: bool) -> QListWidgetItem:
+        item = QListWidgetItem(name, self.tag_list)
+        item.setData(Qt.ItemDataRole.UserRole, tag_id)
+        item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+        item.setCheckState(Qt.CheckState.Checked if shown else Qt.CheckState.Unchecked)
+        return item
+
+    def _update_delete_button(self) -> None:
+        """Only a tag the user made can be deleted."""
+        current = self.tag_list.currentItem()
+        self.delete_button.setEnabled(current is not None and current.data(Qt.ItemDataRole.UserRole) is not None)
+
+    def add_tag(self) -> None:
+        """Create the tag named in the text field; it starts out shown."""
+        try:
+            tag = self.store.create_tag(self.name_input.text())
+        except ValueError as error:
+            QMessageBox.warning(self, "Could not add tag", str(error))
+            return
+        self.tag_list.setCurrentItem(self._add_item(tag.name, tag.id, True))
+        self.name_input.clear()
+
+    def delete_selected_tag(self) -> None:
+        """Delete the highlighted tag after the user confirms."""
+        current = self.tag_list.currentItem()
+        if current is None or current.data(Qt.ItemDataRole.UserRole) is None:
+            return
+        answer = QMessageBox.question(
+            self,
+            "Delete tag",
+            f'Delete the tag "{current.text()}"?\n\nTasks that have it become untagged.',
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            self.store.delete_tag(current.data(Qt.ItemDataRole.UserRole))
+        except ValueError as error:
+            QMessageBox.warning(self, "Could not delete tag", str(error))
+            return
+        self.tag_list.takeItem(self.tag_list.row(current))
+        self._update_delete_button()
+
+    def show_all(self) -> None:
+        """Check every tag, which turns the filter off."""
+        for index in range(self.tag_list.count()):
+            self.tag_list.item(index).setCheckState(Qt.CheckState.Checked)
+
+    def shown_tag_ids(self) -> Optional[set[Optional[int]]]:
+        """Return the checked tags (``None`` in the set is "untagged").
+
+        The result is ``None`` when every tag is checked: no filter at all,
+        so tags created later are shown too.
+        """
+        items = [self.tag_list.item(index) for index in range(self.tag_list.count())]
+        checked = {
+            item.data(Qt.ItemDataRole.UserRole) for item in items if item.checkState() == Qt.CheckState.Checked
+        }
+        return None if len(checked) == len(items) else checked
+
+
 class TaskRow(QFrame):
     """A visible task with native per-task actions and double-click editing."""
 
@@ -351,6 +509,8 @@ class TaskRow(QFrame):
         predecessor_title: Optional[str] = None,
         successor_titles: Optional[list[str]] = None,
         occurrence_predecessor_at: Optional[datetime] = None,
+        tags: Optional[list[Tag]] = None,
+        on_set_tag: Optional[Callable[[Task, Optional[int]], None]] = None,
     ) -> None:
         super().__init__()
         self.task = task
@@ -452,6 +612,28 @@ class TaskRow(QFrame):
             status.setStyleSheet("color: #9aa0a6;")
             layout.addWidget(status)
             return
+
+        if tags and on_set_tag is not None:
+            # The row shows the task's tag and changes it from a menu. On a
+            # repeating task this is the tag of the one occurrence shown.
+            tag_names = {tag.id: tag.name for tag in tags}
+            tag_name = tag_names.get(task.tag_id, UNTAGGED_NAME)
+            tag_button = QToolButton()
+            tag_button.setObjectName("task-tag")
+            tag_button.setAutoRaise(True)
+            tag_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+            tag_button.setText(
+                tag_button.fontMetrics().elidedText(tag_name, Qt.TextElideMode.ElideRight, TAG_LABEL_MAXIMUM_WIDTH)
+            )
+            tag_button.setToolTip(f"Tag: {tag_name}. Click to change it.")
+            tag_menu = QMenu(tag_button)
+            for tag_id, name in [(None, UNTAGGED_NAME), *tag_names.items()]:
+                action = tag_menu.addAction(name)
+                action.setCheckable(True)
+                action.setChecked(tag_id == task.tag_id)
+                action.triggered.connect(lambda _checked=False, chosen=tag_id: on_set_tag(task, chosen))
+            tag_button.setMenu(tag_menu)
+            layout.addWidget(tag_button)
 
         # Every button is as wide as the longer of its two labels, so holding
         # Shift rewords the buttons without resizing or shifting them.
@@ -639,6 +821,9 @@ class SpoonfeedWindow(QMainWindow):
         self.viewing_now = True
         # None means show all tasks; booleans select one energy category.
         self.energy_filter: Optional[bool] = None
+        # None means show every tag; otherwise the set of tags to show, in
+        # which None stands for untagged tasks.
+        self.tag_filter: Optional[set[Optional[int]]] = None
         self.setMinimumSize(720, 360)
         self._build_layout()
         self._show_database_name()
@@ -715,6 +900,11 @@ class SpoonfeedWindow(QMainWindow):
             self.energy_filter_buttons[value] = button
             view_bar.addWidget(button)
         self.energy_filter_buttons[None].setChecked(True)
+        self.tags_button = QPushButton()
+        self.tags_button.setObjectName("tags-button")
+        self.tags_button.setToolTip("Create or delete tags, and choose which tags to show")
+        self.tags_button.clicked.connect(self.open_tags)
+        view_bar.addWidget(self.tags_button)
         self.show_successors_input = QCheckBox("Show successor tasks")
         self.show_successors_input.toggled.connect(lambda _value: self.refresh())
         view_bar.addWidget(self.show_successors_input)
@@ -795,6 +985,8 @@ class SpoonfeedWindow(QMainWindow):
         # A check-off in the previous database earns no image offer here.
         self.last_check_off_at = None
         self.image_prompt_used = False
+        # Tag ids belong to a database, so a filter cannot carry over.
+        self.tag_filter = None
         if self.settings is not None:
             self.settings.setValue(DATABASE_SETTING, str(path))
         self._show_database_name()
@@ -967,9 +1159,58 @@ class SpoonfeedWindow(QMainWindow):
                 show_successors=self.show_successors_input.isChecked(),
                 recent_closed_since=recent_since,
                 low_energy=self.energy_filter,
+                tag_ids=self.tag_filter,
             )
             if task.is_active
         }
+
+    def _current_tags(self) -> list[Tag]:
+        """Load the tags and bring the tag filter and its button up to date.
+
+        Tags can disappear behind the filter's back (deleted, or removed by
+        an undo), so the filter is trimmed to tags that still exist. A filter
+        that then covers every tag is the same as no filter.
+        """
+        tags = self.store.list_tags()
+        every_tag: set[Optional[int]] = {None, *(tag.id for tag in tags)}
+        if self.tag_filter is not None:
+            self.tag_filter &= every_tag
+            if self.tag_filter == every_tag:
+                self.tag_filter = None
+        if self.tag_filter is None:
+            self.tags_button.setText("Tags: all…")
+        else:
+            self.tags_button.setText(f"Tags: {len(self.tag_filter)} of {len(every_tag)}…")
+        return tags
+
+    def open_tags(self) -> None:
+        """Open the tag dialog, then apply the filter chosen in it."""
+        dialog = TagsDialog(self, self.store, self.tag_filter)
+        dialog.exec()
+        self.tag_filter = dialog.shown_tag_ids()
+        self.refresh()
+
+    def set_task_tag(self, task: Task, tag_id: Optional[int]) -> None:
+        """Tag the task of a row, or the single occurrence a row stands for."""
+        try:
+            self.store.set_tag(task.id, tag_id, occurrence_at=task.occurrence_at)
+        except ValueError as error:
+            QMessageBox.warning(self, "Could not change tag", str(error))
+            return
+        self.refresh()
+
+    def _tag_for_new_task(self, related_task: Optional[Task]) -> Optional[int]:
+        """Suggest a tag for a task being created.
+
+        A subtask or successor starts with the tag of the task it was added
+        from. Otherwise, when the list is filtered down to one tag, that tag
+        is suggested so the new task does not vanish as soon as it is saved.
+        """
+        if related_task is not None:
+            return related_task.tag_id
+        if self.tag_filter is not None and len(self.tag_filter) == 1:
+            return next(iter(self.tag_filter))
+        return None
 
     def refresh(self) -> None:
         """Rebuild the list so every action reflects the current SQLite state."""
@@ -979,11 +1220,13 @@ class SpoonfeedWindow(QMainWindow):
                 item.widget().deleteLater()
         point_in_time = self._view_as_of_time()
         recent_since = TaskDialog._utc_value(self.recent_since_input) if self.show_recent_input.isChecked() else None
+        tags = self._current_tags()
         tasks = self.store.list_visible(
             point_in_time,
             show_successors=self.show_successors_input.isChecked(),
             recent_closed_since=recent_since,
             low_energy=self.energy_filter,
+            tag_ids=self.tag_filter,
         )
         predecessor_titles: dict[int, str] = {}
         successor_titles: dict[int, list[str]] = {}
@@ -1016,6 +1259,8 @@ class SpoonfeedWindow(QMainWindow):
                         predecessor_titles.get(task.id),
                         successor_titles.get(task.id),
                         task.occurrence_predecessor_at if self.show_successors_input.isChecked() else None,
+                        tags=tags,
+                        on_set_tag=self.set_task_tag,
                     )
                 )
                 # A parent reports active children hidden by their own defer
@@ -1081,10 +1326,13 @@ class SpoonfeedWindow(QMainWindow):
             selected_parent_id=parent_task.id if parent_task is not None else None,
             selected_predecessor_id=predecessor_task.id if predecessor_task is not None else None,
             low_energy=low_energy,
+            tags=self.store.list_tags(),
+            selected_tag_id=self._tag_for_new_task(parent_task or predecessor_task),
         )
         if dialog.exec() == QDialog.DialogCode.Accepted:
             try:
                 title, notes, defer_at, interval_seconds, repeat_start_at, parent_id, predecessor_id, due_at, is_low_energy = dialog.values()
+                tag_id = dialog.selected_tag_id()
                 self.store.create_task(
                     title,
                     notes,
@@ -1095,6 +1343,7 @@ class SpoonfeedWindow(QMainWindow):
                     parent_id=parent_id,
                     predecessor_id=predecessor_id,
                     due_at=due_at,
+                    tag_id=None if isinstance(tag_id, Keep) else tag_id,
                 )
             except ValueError as error:
                 QMessageBox.warning(self, "Could not save task", str(error))
@@ -1112,6 +1361,10 @@ class SpoonfeedWindow(QMainWindow):
             task,
             parent_choices=[candidate for candidate in self.store.list_parent_candidates(task.id) if candidate.id in visible_ids],
             predecessor_choices=[candidate for candidate in self.store.list_predecessor_candidates(task.id) if candidate.id in visible_ids],
+            tags=self.store.list_tags(),
+            # A row for a repeating task carries that occurrence's tag; the
+            # form edits the series, so it starts from the series' default.
+            selected_tag_id=self.store.get_task(task.id).tag_id,
         )
         if dialog.exec() == QDialog.DialogCode.Accepted:
             if dialog.delete_series_requested:
@@ -1133,6 +1386,7 @@ class SpoonfeedWindow(QMainWindow):
                     parent_id=parent_id,
                     predecessor_id=predecessor_id,
                     due_at=due_at,
+                    tag_id=dialog.selected_tag_id(),
                 )
             except ValueError as error:
                 QMessageBox.warning(self, "Could not save task", str(error))

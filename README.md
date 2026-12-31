@@ -72,6 +72,26 @@ Mark a task **Low energy** in its form to give it a gentle blue tint. The
 three-way **Energy** control filters the home view between all tasks, low-energy
 tasks, and other tasks.
 
+### Tags
+
+Every task has exactly one tag. A task you have not tagged is **Untagged**,
+which counts as a tag of its own.
+
+- The **Tags** button in the view bar opens the tag list. Type a name and press
+  Return (or **Add tag**) to create a tag; select one and press **Delete tag**
+  to remove it. Tasks that had a deleted tag become untagged.
+- Once at least one tag exists, each task row shows its tag. Click it to pick
+  another. The task form has a **Tag** field as well.
+- A repeating task has a default tag, set in its form, which every occurrence
+  starts with. Changing the tag on an occurrence's row changes that occurrence
+  only.
+- In the tag list, untick the tags you do not want to see. The button then
+  reads, for example, "Tags: 2 of 5". **Show all** ticks everything again.
+- A due date outranks the filter: an open task whose due date has arrived is
+  shown whatever its tag.
+- A subtask or successor added from a row starts with that row's tag. With
+  exactly one tag ticked, a new task starts with that tag.
+
 When **Show successor tasks** is enabled, dependency cues show a successor's
 predecessor (`after: …`) and the successors a task unlocks (`unlocks: …`).
 
@@ -138,8 +158,9 @@ repeat intervals if their old application used a different time unit.
 - Use Cmd+Z / Cmd+Shift+Z (or Ctrl equivalents) to undo and redo task changes
   during the current application session.
 - The view bar lets you inspect a past or future point, reveal successor tasks,
-  include recently completed, deleted or won't-do tasks from a chosen time, and
-  switch among all, low-energy, or non-low-energy tasks.
+  include recently completed, deleted or won't-do tasks from a chosen time,
+  switch among all, low-energy, or non-low-energy tasks, and choose which tags
+  to show.
 - Enable **Set due date** in the task form to prevent any **Show after** time
   that would hide the task—or an affected subtask or successor—at/after its
   deadline.

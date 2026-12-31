@@ -4,6 +4,36 @@
 
 Newest first at the top, then roughly in the order the features were added.
 
+- Added the tagging system xvade asked for on 2026-12-31: tags can be created
+  and deleted, every task has exactly one tag, repeating occurrences are tagged
+  separately from a series default, and the list can be filtered by a set of
+  tags.
+  - Storage: a `tags` table, `tasks.tag_id` (for a series: the default), and
+    `occurrence_tags` for occurrences tagged on their own. "Untagged" is
+    `NULL`, not a row, so it cannot be deleted and needs no migration.
+  - `TaskStore.create_tag`, `delete_tag`, `list_tags` and `set_tag`;
+    `create_task` and `update_task` take `tag_id` (`update_task` leaves the
+    tag alone when given `KEEP`, since `None` means untagged). All of it goes
+    through undo/redo, whose table list is now `_SNAPSHOT_TABLES`.
+  - Filter: `list_visible(tag_ids=...)`. It is applied the way the energy
+    filter is, after the list is built, so a subtask stays visible when its
+    parent is filtered out.
+  - Interface: `TagsDialog` (create, delete, choose what is shown) behind the
+    view bar's **Tags** button; a tag menu on each row (`task-tag`); a tag
+    field in `TaskDialog`. Rows and the form show tag controls only once a
+    tag exists.
+  - Decisions made while building, to confirm with xvade:
+    - Deleting a tag makes its tasks untagged, closed tasks and individually
+      tagged occurrences included.
+    - "Overridden by due dates" is read as: an open task whose due date has
+      arrived is shown whatever its tag. A due date still in the future does
+      not exempt a task. The energy filter has no such exemption and was not
+      changed.
+    - An occurrence that was never tagged on its own follows the series'
+      default, also when the default changes later.
+    - The tag filter lasts for the session and is not remembered.
+  - Not done: renaming tags, showing tags in the **Checked off since**
+    window, and more than one tag per task (the request says that may come).
 - The user can choose the database file, as xvade asked on 2026-12-31.
   - The header's **Database** button has **Open database…** and **New
     database…**. Both end in `SpoonfeedWindow.open_database`, which swaps the
@@ -130,18 +160,7 @@ Every feature from `PROMPT.md` is implemented. Keep future work focused on UX
 polish, migrations, and expanded test scenarios rather than changing the
 established task rules.
 
-Requested by xvade on 2026-12-31, not started (the row-button, layout and
-database requests from the same day are done; see the top of this file):
-
-- [ ] Add a tagging system. To start with:
-  - Tags can be created and deleted.
-  - Every task has exactly one tag; "untagged" is itself a tag. (This may
-    change later.)
-  - Each occurrence of a repeating task is tagged separately. The series has a
-    default tag that every occurrence starts with.
-  - The user can filter by a chosen set of tags, which hides every task whose
-    tag is not in the set. A due date overrides this hiding, as it does other
-    hiding.
+Everything xvade requested on 2026-12-31 is done; see the top of this file.
 
 Known follow-ups found while reading the code, none of them started:
 

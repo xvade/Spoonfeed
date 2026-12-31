@@ -12,11 +12,36 @@ from datetime import date, datetime, timedelta, timezone
 from itertools import chain
 from pathlib import Path
 import sqlite3
-from typing import Optional
+from typing import Collection, Optional, Union
 
 
 SnapshotTable = tuple[tuple[object, ...], ...]
-Snapshot = tuple[SnapshotTable, SnapshotTable, SnapshotTable, SnapshotTable, SnapshotTable]
+# One entry per table in ``_SNAPSHOT_TABLES``, in that order.
+Snapshot = tuple[SnapshotTable, ...]
+
+# Every table undo/redo saves and restores, with the column order that makes
+# two snapshots of the same data compare equal.
+_SNAPSHOT_TABLES = (
+    ("tags", "id"),
+    ("tasks", "id"),
+    ("completed_occurrences", "task_id, occurrence_at"),
+    ("deleted_occurrences", "task_id, occurrence_at"),
+    ("deferred_occurrences", "task_id, occurrence_at"),
+    ("occurrence_tags", "task_id, occurrence_at"),
+    ("daily_task_stars", "task_id, occurrence_at"),
+)
+
+
+class Keep:
+    """The type of :data:`KEEP`."""
+
+
+# Passed for a value that an update should leave as it is, where ``None``
+# already means something else (for a tag: untagged).
+KEEP = Keep()
+
+# What the interface calls the absence of a tag. No tag may take this name.
+UNTAGGED_NAME = "Untagged"
 
 
 def utc_now() -> datetime:
@@ -34,6 +59,14 @@ def to_storage(value: datetime) -> str:
 def from_storage(value: Optional[str]) -> Optional[datetime]:
     """Turn a stored ISO timestamp back into an aware datetime."""
     return datetime.fromisoformat(value) if value is not None else None
+
+
+@dataclass(frozen=True)
+class Tag:
+    """A user-made label. A task without one is "untagged", which is ``None``."""
+
+    id: int
+    name: str
 
 
 @dataclass(frozen=True)
@@ -66,6 +99,10 @@ class Task:
     # flags are what tells each pair apart afterwards.
     already_done: bool = False
     wont_do: bool = False
+    # Every task has exactly one tag; ``None`` is the built-in "untagged".
+    # On a repeating series this is the default its occurrences start with,
+    # and on an occurrence it is that occurrence's own tag.
+    tag_id: Optional[int] = None
     parent_id: Optional[int] = None
     depth: int = 0
     hidden_child_count: int = 0
@@ -97,6 +134,9 @@ class _OccurrenceRecords:
     deleted: dict[str, datetime] = field(default_factory=dict)
     # Occurrence key -> the display time that replaces its scheduled time.
     deferred: dict[str, datetime] = field(default_factory=dict)
+    # Occurrence key -> the tag given to that occurrence in place of the
+    # series' default (``None`` when it was explicitly made untagged).
+    tags: dict[str, Optional[int]] = field(default_factory=dict)
 
 
 def occurrence_index(start: datetime, interval: timedelta, occurrence_key: str) -> Optional[int]:
@@ -161,6 +201,17 @@ class TaskStore:
 
     def _create_schema(self) -> None:
         """Create or migrate the schema for the currently implemented features."""
+        # Tags come first because tasks refer to them. "Untagged" is not a
+        # row here: it is the absence of a tag, so it can never be deleted.
+        self.connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS tags (
+                id INTEGER PRIMARY KEY,
+                name TEXT NOT NULL UNIQUE COLLATE NOCASE CHECK(length(trim(name)) > 0),
+                created_at TEXT NOT NULL
+            )
+            """
+        )
         self.connection.execute(
             """
             CREATE TABLE IF NOT EXISTS tasks (
@@ -174,6 +225,7 @@ class TaskStore:
                 low_energy INTEGER NOT NULL DEFAULT 0 CHECK(low_energy IN (0, 1)),
                 already_done INTEGER NOT NULL DEFAULT 0 CHECK(already_done IN (0, 1)),
                 wont_do INTEGER NOT NULL DEFAULT 0 CHECK(wont_do IN (0, 1)),
+                tag_id INTEGER REFERENCES tags(id),
                 repeat_interval_seconds INTEGER,
                 repeat_start_at TEXT,
                 parent_id INTEGER REFERENCES tasks(id),
@@ -205,6 +257,9 @@ class TaskStore:
             self.connection.execute("ALTER TABLE tasks ADD COLUMN already_done INTEGER NOT NULL DEFAULT 0")
         if "wont_do" not in columns:
             self.connection.execute("ALTER TABLE tasks ADD COLUMN wont_do INTEGER NOT NULL DEFAULT 0")
+        if "tag_id" not in columns:
+            # Existing tasks start out untagged.
+            self.connection.execute("ALTER TABLE tasks ADD COLUMN tag_id INTEGER REFERENCES tags(id)")
         self.connection.execute(
             """
             CREATE TABLE IF NOT EXISTS completed_occurrences (
@@ -247,6 +302,16 @@ class TaskStore:
         )
         self.connection.execute(
             """
+            CREATE TABLE IF NOT EXISTS occurrence_tags (
+                task_id INTEGER NOT NULL REFERENCES tasks(id),
+                occurrence_at TEXT NOT NULL,
+                tag_id INTEGER REFERENCES tags(id),
+                PRIMARY KEY(task_id, occurrence_at)
+            )
+            """
+        )
+        self.connection.execute(
+            """
             CREATE TABLE IF NOT EXISTS daily_task_stars (
                 task_id INTEGER NOT NULL REFERENCES tasks(id),
                 occurrence_at TEXT NOT NULL DEFAULT '',
@@ -281,6 +346,8 @@ class TaskStore:
         )
         self.connection.execute("CREATE INDEX IF NOT EXISTS tasks_parent_index ON tasks(parent_id, created_at)")
         self.connection.execute("CREATE INDEX IF NOT EXISTS tasks_predecessor_index ON tasks(predecessor_id)")
+        self.connection.execute("CREATE INDEX IF NOT EXISTS tasks_tag_index ON tasks(tag_id)")
+        self.connection.execute("CREATE INDEX IF NOT EXISTS occurrence_tags_tag_index ON occurrence_tags(tag_id)")
         self.connection.commit()
 
     def create_task(
@@ -296,6 +363,7 @@ class TaskStore:
         parent_id: Optional[int] = None,
         predecessor_id: Optional[int] = None,
         due_at: Optional[datetime] = None,
+        tag_id: Optional[int] = None,
     ) -> Task:
         """Persist a normal task or a repeating series.
 
@@ -310,12 +378,13 @@ class TaskStore:
         self._validate_repeat(repeat_interval_seconds, repeat_start_at)
         self._validate_parent(parent_id, repeat_interval_seconds is not None)
         self._validate_predecessor(predecessor_id, parent_id)
+        self._validate_tag(tag_id)
         visible_after = repeat_start_at if repeat_interval_seconds is not None else (defer_at or created)
         self._validate_deferral(visible_after, due_at)
         cursor = self.connection.execute(
             """
-            INSERT INTO tasks(title, notes, created_at, defer_at, low_energy, repeat_interval_seconds, repeat_start_at, parent_id, predecessor_id, due_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO tasks(title, notes, created_at, defer_at, low_energy, repeat_interval_seconds, repeat_start_at, parent_id, predecessor_id, due_at, tag_id)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 cleaned_title,
@@ -328,6 +397,7 @@ class TaskStore:
                 parent_id,
                 predecessor_id,
                 to_storage(due_at) if due_at is not None else None,
+                tag_id,
             ),
         )
         self.connection.commit()
@@ -348,8 +418,15 @@ class TaskStore:
         show_successors: bool = False,
         recent_closed_since: Optional[datetime] = None,
         low_energy: Optional[bool] = None,
+        tag_ids: Optional[Collection[Optional[int]]] = None,
     ) -> list[Task]:
-        """List tasks for an as-of view, optionally restricted by energy level."""
+        """List tasks for an as-of view, optionally restricted by energy level and tag.
+
+        ``tag_ids`` is the set of tags to show, with ``None`` in it standing
+        for untagged tasks; leaving the argument out shows every tag. A task
+        whose tag is not in the set is hidden unless it is still open and its
+        due date has arrived, because nothing may hide a task that is due.
+        """
         point_in_time = now or utc_now()
         stamp = to_storage(point_in_time)
         active_at_point = "(completed_at IS NULL OR completed_at > ?) AND (deleted_at IS NULL OR deleted_at > ?)"
@@ -403,9 +480,14 @@ class TaskStore:
                 """
                 SELECT tasks.*, deleted_occurrences.occurrence_at AS occurrence_at,
                        deleted_occurrences.deleted_at AS occurrence_deleted_at,
-                       deleted_occurrences.wont_do AS occurrence_wont_do
+                       deleted_occurrences.wont_do AS occurrence_wont_do,
+                       occurrence_tags.task_id IS NOT NULL AS occurrence_is_tagged,
+                       occurrence_tags.tag_id AS occurrence_tag_id
                 FROM deleted_occurrences
                 JOIN tasks ON tasks.id = deleted_occurrences.task_id
+                LEFT JOIN occurrence_tags
+                  ON occurrence_tags.task_id = deleted_occurrences.task_id
+                 AND occurrence_tags.occurrence_at = deleted_occurrences.occurrence_at
                 WHERE deleted_occurrences.deleted_at >= ?
                   AND deleted_occurrences.deleted_at <= ?
                   AND tasks.deleted_at IS NULL
@@ -425,10 +507,19 @@ class TaskStore:
                             occurrence_at=occurrence_at,
                             deleted_at=deleted_at,
                             wont_do=bool(row["occurrence_wont_do"]),
+                            tag_id=row["occurrence_tag_id"] if row["occurrence_is_tagged"] else series.tag_id,
                         )
                     )
         if low_energy is not None:
             visible = [task for task in visible if task.low_energy is low_energy]
+        if tag_ids is not None:
+            shown_tags = set(tag_ids)
+            visible = [
+                task
+                for task in visible
+                if task.tag_id in shown_tags
+                or (task.is_active and task.due_at is not None and task.due_at <= point_in_time)
+            ]
         return self._with_daily_stars(visible)
 
     def toggle_star(
@@ -500,9 +591,14 @@ class TaskStore:
             """
             SELECT tasks.*, completed_occurrences.occurrence_at AS occurrence_at,
                    completed_occurrences.completed_at AS occurrence_completed_at,
-                   completed_occurrences.already_done AS occurrence_already_done
+                   completed_occurrences.already_done AS occurrence_already_done,
+                   occurrence_tags.task_id IS NOT NULL AS occurrence_is_tagged,
+                   occurrence_tags.tag_id AS occurrence_tag_id
             FROM completed_occurrences
             JOIN tasks ON tasks.id = completed_occurrences.task_id
+            LEFT JOIN occurrence_tags
+              ON occurrence_tags.task_id = completed_occurrences.task_id
+             AND occurrence_tags.occurrence_at = completed_occurrences.occurrence_at
             WHERE completed_occurrences.completed_at >= ? AND tasks.deleted_at IS NULL
             ORDER BY completed_occurrences.completed_at DESC, tasks.id DESC
             """,
@@ -520,6 +616,7 @@ class TaskStore:
                         occurrence_at=occurrence_at,
                         completed_at=completed_at,
                         already_done=bool(row["occurrence_already_done"]),
+                        tag_id=row["occurrence_tag_id"] if row["occurrence_is_tagged"] else series.tag_id,
                     )
                 )
         return sorted(completed, key=lambda task: (task.completed_at or task.created_at, task.id), reverse=True)
@@ -570,8 +667,14 @@ class TaskStore:
         parent_id: Optional[int] = None,
         predecessor_id: Optional[int] = None,
         due_at: Optional[datetime] = None,
+        tag_id: Union[Optional[int], Keep] = KEEP,
     ) -> Task:
-        """Update an active task or every virtual task in a recurring series."""
+        """Update an active task or every virtual task in a recurring series.
+
+        ``tag_id`` replaces the task's tag, or a series' default tag, unless
+        it is left as :data:`KEEP`. Occurrences that were tagged individually
+        keep their own tag either way.
+        """
         before = self._snapshot()
         current = self.get_task(task_id)
         cleaned_title = title.strip()
@@ -582,6 +685,8 @@ class TaskStore:
         self._validate_predecessor(predecessor_id, parent_id, task_id=task_id)
         if repeat_interval_seconds is not None and self._descendant_ids(task_id):
             raise ValueError("A repeating task cannot be a parent task")
+        new_tag_id = current.tag_id if isinstance(tag_id, Keep) else tag_id
+        self._validate_tag(new_tag_id)
         visible_after = repeat_start_at if repeat_interval_seconds is not None else defer_at
         self._validate_deferral(visible_after, due_at, task_id=task_id)
         result = self.connection.execute(
@@ -589,7 +694,7 @@ class TaskStore:
             UPDATE tasks
             SET title = ?, notes = ?, defer_at = ?, low_energy = ?,
                 repeat_interval_seconds = ?, repeat_start_at = ?
-                , parent_id = ?, predecessor_id = ?, due_at = ?
+                , parent_id = ?, predecessor_id = ?, due_at = ?, tag_id = ?
             WHERE id = ? AND completed_at IS NULL AND deleted_at IS NULL
             """,
             (
@@ -602,6 +707,7 @@ class TaskStore:
                 parent_id,
                 predecessor_id,
                 to_storage(due_at) if due_at is not None else None,
+                new_tag_id,
                 task_id,
             ),
         )
@@ -610,6 +716,77 @@ class TaskStore:
             raise ValueError("Only active tasks can be edited")
         self._record_action(before)
         return self.get_task(task_id)
+
+    def list_tags(self) -> list[Tag]:
+        """Return every tag the user has made, in alphabetical order."""
+        rows = self.connection.execute("SELECT id, name FROM tags ORDER BY name COLLATE NOCASE, id").fetchall()
+        return [Tag(id=row["id"], name=row["name"]) for row in rows]
+
+    def create_tag(self, name: str) -> Tag:
+        """Add a tag. Names are unique without regard to letter case."""
+        before = self._snapshot()
+        cleaned_name = name.strip()
+        if not cleaned_name:
+            raise ValueError("A tag needs a name")
+        if cleaned_name.casefold() == UNTAGGED_NAME.casefold():
+            raise ValueError(f'"{UNTAGGED_NAME}" is the built-in tag for tasks without one')
+        try:
+            cursor = self.connection.execute(
+                "INSERT INTO tags(name, created_at) VALUES (?, ?)", (cleaned_name, to_storage(utc_now()))
+            )
+        except sqlite3.IntegrityError as error:
+            raise ValueError(f'There is already a tag named "{cleaned_name}"') from error
+        self.connection.commit()
+        self._record_action(before)
+        return Tag(id=cursor.lastrowid, name=cleaned_name)  # type: ignore[arg-type]
+
+    def delete_tag(self, tag_id: int) -> None:
+        """Remove a tag; everything that carried it becomes untagged.
+
+        That covers open and closed tasks, series defaults and individually
+        tagged occurrences alike, so no row is left pointing at a tag that
+        no longer exists. Undo brings the tag and its uses back.
+        """
+        before = self._snapshot()
+        self._validate_tag(tag_id)
+        self.connection.execute("UPDATE tasks SET tag_id = NULL WHERE tag_id = ?", (tag_id,))
+        self.connection.execute("UPDATE occurrence_tags SET tag_id = NULL WHERE tag_id = ?", (tag_id,))
+        self.connection.execute("DELETE FROM tags WHERE id = ?", (tag_id,))
+        self.connection.commit()
+        self._record_action(before)
+
+    def set_tag(self, task_id: int, tag_id: Optional[int], *, occurrence_at: Optional[datetime] = None) -> None:
+        """Give a task its one tag (``None`` for untagged).
+
+        With ``occurrence_at``, only that occurrence of a repeating series is
+        tagged, and it stops following the series' default. Without it, a
+        series' default tag is what changes.
+        """
+        before = self._snapshot()
+        task = self.get_task(task_id)
+        if not task.is_active:
+            raise ValueError("Only active tasks can be tagged")
+        self._validate_tag(tag_id)
+        if task.is_repeating and occurrence_at is not None:
+            self.connection.execute(
+                """
+                INSERT INTO occurrence_tags(task_id, occurrence_at, tag_id)
+                VALUES (?, ?, ?)
+                ON CONFLICT(task_id, occurrence_at) DO UPDATE SET tag_id = excluded.tag_id
+                """,
+                (task_id, to_storage(occurrence_at), tag_id),
+            )
+        else:
+            self.connection.execute("UPDATE tasks SET tag_id = ? WHERE id = ?", (tag_id, task_id))
+        self.connection.commit()
+        self._record_action(before)
+
+    def _validate_tag(self, tag_id: Optional[int]) -> None:
+        """Reject a tag id that does not exist; ``None`` (untagged) always does."""
+        if tag_id is None:
+            return
+        if self.connection.execute("SELECT 1 FROM tags WHERE id = ?", (tag_id,)).fetchone() is None:
+            raise ValueError("That tag no longer exists")
 
     def complete_task(
         self,
@@ -834,24 +1011,10 @@ class TaskStore:
 
     def _snapshot(self) -> Snapshot:
         """Capture mutable task tables for in-session undo/redo restoration."""
-        tasks = tuple(tuple(row) for row in self.connection.execute("SELECT * FROM tasks ORDER BY id"))
-        occurrences = tuple(
-            tuple(row)
-            for row in self.connection.execute("SELECT * FROM completed_occurrences ORDER BY task_id, occurrence_at")
+        return tuple(
+            tuple(tuple(row) for row in self.connection.execute(f"SELECT * FROM {table} ORDER BY {order}"))
+            for table, order in _SNAPSHOT_TABLES
         )
-        deleted_occurrences = tuple(
-            tuple(row)
-            for row in self.connection.execute("SELECT * FROM deleted_occurrences ORDER BY task_id, occurrence_at")
-        )
-        deferred_occurrences = tuple(
-            tuple(row)
-            for row in self.connection.execute("SELECT * FROM deferred_occurrences ORDER BY task_id, occurrence_at")
-        )
-        daily_stars = tuple(
-            tuple(row)
-            for row in self.connection.execute("SELECT * FROM daily_task_stars ORDER BY task_id, occurrence_at")
-        )
-        return tasks, occurrences, deleted_occurrences, deferred_occurrences, daily_stars
 
     def _record_action(self, before: Snapshot) -> None:
         """Store a completed mutation and invalidate redo after a divergent action."""
@@ -861,24 +1024,16 @@ class TaskStore:
             self._redo_stack.clear()
 
     def _restore_snapshot(self, snapshot: Snapshot) -> None:
-        """Replace mutable tables with a prior snapshot while honoring self FKs."""
-        tasks, occurrences, deleted_occurrences, deferred_occurrences, daily_stars = snapshot
+        """Replace mutable tables with a prior snapshot while honoring foreign keys."""
+        # Rows refer to each other (and tasks to themselves), so foreign keys
+        # are checked once, when the whole exchange is committed.
         self.connection.execute("PRAGMA defer_foreign_keys = ON")
-        self.connection.execute("DELETE FROM completed_occurrences")
-        self.connection.execute("DELETE FROM deleted_occurrences")
-        self.connection.execute("DELETE FROM deferred_occurrences")
-        self.connection.execute("DELETE FROM daily_task_stars")
-        self.connection.execute("DELETE FROM tasks")
+        for table, _order in _SNAPSHOT_TABLES:
+            self.connection.execute(f"DELETE FROM {table}")
         # Rows are whole table rows in table order, as ``_snapshot`` read
         # them, so the number of placeholders follows the row. A database
         # that gained columns by migration and a new one both restore.
-        for table, rows in (
-            ("tasks", tasks),
-            ("completed_occurrences", occurrences),
-            ("deleted_occurrences", deleted_occurrences),
-            ("deferred_occurrences", deferred_occurrences),
-            ("daily_task_stars", daily_stars),
-        ):
+        for (table, _order), rows in zip(_SNAPSHOT_TABLES, snapshot):
             if rows:
                 placeholders = ", ".join("?" for _ in rows[0])
                 self.connection.executemany(f"INSERT INTO {table} VALUES ({placeholders})", rows)
@@ -906,10 +1061,15 @@ class TaskStore:
             "SELECT occurrence_at, defer_at FROM deferred_occurrences WHERE task_id = ?",
             (task_id,),
         ).fetchall()
+        tag_rows = self.connection.execute(
+            "SELECT occurrence_at, tag_id FROM occurrence_tags WHERE task_id = ?",
+            (task_id,),
+        ).fetchall()
         return _OccurrenceRecords(
             completed=frozenset(row["occurrence_at"] for row in completed_rows),
             deleted={row["occurrence_at"]: datetime.fromisoformat(row["deleted_at"]) for row in deleted_rows},
             deferred={row["occurrence_at"]: datetime.fromisoformat(row["defer_at"]) for row in deferred_rows},
+            tags={row["occurrence_at"]: row["tag_id"] for row in tag_rows},
         )
 
     def _visible_occurrences(self, task: Task, now: datetime, *, show_successors: bool = False) -> list[Task]:
@@ -962,9 +1122,10 @@ class TaskStore:
         occurrences: list[Task] = []
         for index in shown_indexes:
             occurrence_at = start + interval * index
+            occurrence_key = to_storage(occurrence_at)
             # A deferred occurrence keeps its place in the chain; only the
             # time at which it may appear moves.
-            display_at = records.deferred.get(to_storage(occurrence_at), occurrence_at)
+            display_at = records.deferred.get(occurrence_key, occurrence_at)
             if display_at <= now:
                 occurrences.append(
                     replace(
@@ -972,6 +1133,9 @@ class TaskStore:
                         defer_at=display_at,
                         occurrence_at=occurrence_at,
                         occurrence_predecessor_at=occurrence_at - interval if index > 0 else None,
+                        # An occurrence carries the series' default tag until
+                        # it is given one of its own.
+                        tag_id=records.tags.get(occurrence_key, task.tag_id),
                     )
                 )
         return occurrences
@@ -1166,6 +1330,7 @@ class TaskStore:
             low_energy=bool(row["low_energy"]),
             already_done=bool(row["already_done"]),
             wont_do=bool(row["wont_do"]),
+            tag_id=row["tag_id"],
             repeat_interval_seconds=row["repeat_interval_seconds"],
             repeat_start_at=from_storage(row["repeat_start_at"]),
             parent_id=row["parent_id"],
