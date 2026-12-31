@@ -4,6 +4,22 @@
 
 Newest first at the top, then roughly in the order the features were added.
 
+- Fixed times picked across a daylight-saving change being stored an hour
+  off (found 2026-12-31 when xvade asked whether due and defer dates work
+  across DST). Every date field in the window (defer, due, repeat start,
+  "View as of", both "since" fields) is read by `TaskDialog._utc_value`,
+  which took the wall-clock time and attached *today's* UTC offset. A due
+  date of 09:00 in July set in January was therefore stored, and shown from
+  then on, as 10:00. It now asks Qt for the moment in time, which uses the
+  time zone's rules for the date picked. `local_midnight` replaces the same
+  mistake in the two places that work out a local midnight (the default of
+  "Checked off since" and the timer that resets daily stars).
+  - Times were always stored in UTC and compared in UTC, and shown with the
+    right offset for their own date; only the way in was wrong.
+  - Tasks saved with the old code keep the time they were stored with, which
+    is the time the window has been showing for them. Nothing is rewritten.
+  - The tests change the process's time zone (`TZ` and `time.tzset`), so
+    they check this on CI, which runs in UTC.
 - A repeating occurrence's row now says just "repeats" (it used to add the
   occurrence's time, which moved to the tooltip), and that text is lighter in
   a dark theme, as xvade asked on 2026-12-31. `quiet_text_style` in
@@ -279,6 +295,12 @@ Known follow-ups found while reading the code, none of them started:
   should go back to "all" in that case.
 
 ## How repeating occurrences are computed
+
+Decided by xvade on 2026-12-31: leave repeating tasks as they are across
+daylight-saving changes. "Every 1 days" is every 86,400 seconds from the start
+time, so the occurrences move by an hour on the clock when the clocks change
+(a 09:00 daily task started in winter turns up at 10:00 in summer). This is
+known and intended; do not "fix" it.
 
 - `TaskStore._visible_occurrences` numbers a series' due occurrences from 0
   and turns the stored completed/deleted rows into sorted indexes

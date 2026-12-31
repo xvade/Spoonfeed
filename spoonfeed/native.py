@@ -8,7 +8,7 @@ implemented without coupling them to Qt widgets.
 from __future__ import annotations
 
 import argparse
-from datetime import datetime, timedelta, timezone, tzinfo
+from datetime import date, datetime, timedelta, timezone
 import math
 from pathlib import Path
 import random
@@ -108,16 +108,19 @@ RESERVED_HOTKEYS = {
 }
 
 
-def local_timezone() -> tzinfo:
-    """Return the current system timezone used by Qt's native datetime editor."""
-    return datetime.now().astimezone().tzinfo or timezone.utc
+def local_midnight(day: date) -> datetime:
+    """Return, in UTC, the moment a calendar day starts where the user is.
+
+    The time zone's rules for that day are used, not the offset in force
+    right now: the two differ by an hour across a daylight-saving change.
+    (A naive datetime given to ``astimezone`` is read as local time.)
+    """
+    return datetime.combine(day, datetime.min.time()).astimezone(timezone.utc)
 
 
 def previous_local_midnight() -> datetime:
     """Return the local midnight that began the previous calendar day in UTC."""
-    local_now = datetime.now().astimezone()
-    today_midnight = datetime.combine(local_now.date(), datetime.min.time(), local_now.tzinfo)
-    return (today_midnight - timedelta(days=1)).astimezone(timezone.utc)
+    return local_midnight(datetime.now().astimezone().date() - timedelta(days=1))
 
 
 class ElidedLabel(QLabel):
@@ -387,11 +390,16 @@ class TaskDialog(QDialog):
 
     @staticmethod
     def _utc_value(editor: QDateTimeEdit) -> datetime:
-        """Read a native local-time editor and normalize it for TaskStore."""
-        selected = editor.dateTime().toPython()
-        if selected.tzinfo is None:
-            selected = selected.replace(tzinfo=local_timezone())
-        return selected.astimezone(timezone.utc)
+        """Read a native local-time editor and normalize it for TaskStore.
+
+        Qt is asked for the moment in time the editor shows, which it works
+        out with the time zone's rules for the date picked. Reading the wall
+        clock time and attaching today's UTC offset instead (as this did
+        before) is an hour off for any date on the other side of a
+        daylight-saving change.
+        """
+        milliseconds = editor.dateTime().toMSecsSinceEpoch()
+        return datetime(1970, 1, 1, tzinfo=timezone.utc) + timedelta(milliseconds=milliseconds)
 
     def selected_tag_id(self) -> Union[Optional[int], Keep]:
         """Return the chosen tag, or ``KEEP`` when the form offered no choice."""
@@ -1761,9 +1769,7 @@ class SpoonfeedWindow(QMainWindow):
     def _schedule_daily_star_reset(self) -> None:
         """Refresh task rows immediately after the next local midnight."""
         local_now = datetime.now().astimezone()
-        next_midnight = datetime.combine(
-            (local_now + timedelta(days=1)).date(), datetime.min.time(), local_now.tzinfo
-        )
+        next_midnight = local_midnight(local_now.date() + timedelta(days=1))
         milliseconds = math.ceil((next_midnight - local_now).total_seconds() * 1000) + 50
         self.star_reset_timer.start(max(1_000, milliseconds))
 
