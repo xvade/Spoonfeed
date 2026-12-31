@@ -47,7 +47,18 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .store import KEEP, UNTAGGED_NAME, Tag, Task, TaskStore, Keep, check_database_file, utc_now
+from .store import (
+    KEEP,
+    TAG_DELETED,
+    UNTAGGED_NAME,
+    Keep,
+    Tag,
+    TagChange,
+    Task,
+    TaskStore,
+    check_database_file,
+    utc_now,
+)
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -493,6 +504,47 @@ class TagsDialog(QDialog):
         return None if len(checked) == len(items) else checked
 
 
+def describe_tag_change(change: TagChange) -> str:
+    """Put one tag-history entry into a line: when, from what, to what, and why."""
+    when = change.changed_at.astimezone().strftime("%Y-%m-%d %H:%M")
+    line = f"{when} · {change.from_tag_name or UNTAGGED_NAME} → {change.to_tag_name or UNTAGGED_NAME}"
+    if change.cause == TAG_DELETED:
+        line += " (the tag was deleted)"
+    return line
+
+
+class TagHistoryDialog(QDialog):
+    """A read-only list of every change of one task's tag, oldest first."""
+
+    def __init__(self, parent: QWidget, task: Task, current_tag_name: str, changes: list[TagChange]) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Tag history")
+        self.setModal(True)
+        self.setMinimumWidth(420)
+        layout = QVBoxLayout(self)
+        heading = ElidedLabel(task.title)
+        heading.setToolTip(task.title)
+        heading_font = heading.font()
+        heading_font.setBold(True)
+        heading.setFont(heading_font)
+        layout.addWidget(heading)
+        layout.addWidget(QLabel(f"Current tag: {current_tag_name}"))
+        self.change_list = QListWidget()
+        self.change_list.setObjectName("tag-change-list")
+        for change in changes:
+            line = describe_tag_change(change)
+            if task.occurrence_at is not None and change.occurrence_at is None:
+                # In an occurrence's history, a change it only inherited.
+                line += " (series default)"
+            self.change_list.addItem(line)
+        if not changes:
+            self.change_list.addItem("This task's tag has not changed since it was created.")
+        layout.addWidget(self.change_list, 1)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        buttons.rejected.connect(self.accept)
+        layout.addWidget(buttons)
+
+
 class TaskRow(QFrame):
     """A visible task with native per-task actions and double-click editing."""
 
@@ -511,6 +563,7 @@ class TaskRow(QFrame):
         occurrence_predecessor_at: Optional[datetime] = None,
         tags: Optional[list[Tag]] = None,
         on_set_tag: Optional[Callable[[Task, Optional[int]], None]] = None,
+        on_show_tag_history: Optional[Callable[[Task], None]] = None,
     ) -> None:
         super().__init__()
         self.task = task
@@ -632,6 +685,9 @@ class TaskRow(QFrame):
                 action.setCheckable(True)
                 action.setChecked(tag_id == task.tag_id)
                 action.triggered.connect(lambda _checked=False, chosen=tag_id: on_set_tag(task, chosen))
+            if on_show_tag_history is not None:
+                tag_menu.addSeparator()
+                tag_menu.addAction("Tag history…", lambda: on_show_tag_history(task))
             tag_button.setMenu(tag_menu)
             layout.addWidget(tag_button)
 
@@ -1199,6 +1255,17 @@ class SpoonfeedWindow(QMainWindow):
             return
         self.refresh()
 
+    def show_tag_history(self, task: Task) -> None:
+        """Show when and how the tag of a row's task (or occurrence) changed."""
+        tag_names = {tag.id: tag.name for tag in self.store.list_tags()}
+        dialog = TagHistoryDialog(
+            self,
+            task,
+            tag_names.get(task.tag_id, UNTAGGED_NAME),
+            self.store.tag_history(task.id, occurrence_at=task.occurrence_at),
+        )
+        dialog.exec()
+
     def _tag_for_new_task(self, related_task: Optional[Task]) -> Optional[int]:
         """Suggest a tag for a task being created.
 
@@ -1261,6 +1328,7 @@ class SpoonfeedWindow(QMainWindow):
                         task.occurrence_predecessor_at if self.show_successors_input.isChecked() else None,
                         tags=tags,
                         on_set_tag=self.set_task_tag,
+                        on_show_tag_history=self.show_tag_history,
                     )
                 )
                 # A parent reports active children hidden by their own defer

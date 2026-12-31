@@ -8,7 +8,7 @@ from tempfile import TemporaryDirectory
 from typing import Optional
 import unittest
 
-from spoonfeed.store import KEEP, Tag, TaskStore, check_database_file
+from spoonfeed.store import KEEP, TAG_ASSIGNED, TAG_DELETED, Tag, TagChange, TaskStore, check_database_file
 
 
 NOW = datetime(2026, 8, 21, 18, 0, tzinfo=timezone.utc)
@@ -447,6 +447,136 @@ class TaskStoreTests(unittest.TestCase):
         self.assertEqual([task.tag_id for task in self.store.list_completed_since(start)], [None])
         closed = [task for task in self.store.list_visible(NOW, recent_closed_since=start) if not task.is_active]
         self.assertEqual([(task.occurrence_at, task.tag_id) for task in closed], [(start + hour, home.id)])
+
+    def test_tag_history_records_when_and_how_each_tag_change_happened(self) -> None:
+        work = self.store.create_tag("Work")
+        home = self.store.create_tag("Home")
+        task = self.store.create_task("Tracked", created_at=NOW, tag_id=work.id)
+        hour = timedelta(hours=1)
+        # Creating a task with a tag is its starting point, not a change.
+        self.assertEqual(self.store.tag_history(task.id), [])
+
+        self.store.set_tag(task.id, home.id, at=NOW + hour)
+        self.store.set_tag(task.id, home.id, at=NOW + 2 * hour)  # Same tag: nothing happened.
+        self.store.set_tag(task.id, None, at=NOW + 3 * hour)
+        self.store.update_task(task.id, "Tracked", "", NOW)  # Tag left alone.
+        self.store.update_task(task.id, "Tracked", "", NOW, tag_id=KEEP)
+        self.store.update_task(task.id, "Tracked", "", NOW, tag_id=None)  # Already untagged.
+
+        self.assertEqual(
+            self.store.tag_history(task.id),
+            [
+                TagChange(task.id, None, NOW + hour, work.id, "Work", home.id, "Home", TAG_ASSIGNED),
+                TagChange(task.id, None, NOW + 3 * hour, home.id, "Home", None, None, TAG_ASSIGNED),
+            ],
+        )
+
+        # A tag chosen in the edit form is recorded like one chosen on the row.
+        self.store.update_task(task.id, "Tracked", "", NOW, tag_id=work.id)
+        latest = self.store.tag_history(task.id)[-1]
+        self.assertEqual(
+            (latest.from_tag_name, latest.to_tag_id, latest.to_tag_name, latest.cause),
+            (None, work.id, "Work", TAG_ASSIGNED),
+        )
+        self.assertGreater(latest.changed_at, NOW + 3 * hour)
+
+        # Undoing a change takes its history entry with it; redoing restores it.
+        self.assertTrue(self.store.undo())
+        self.assertEqual(len(self.store.tag_history(task.id)), 2)
+        self.assertTrue(self.store.redo())
+        self.assertEqual(len(self.store.tag_history(task.id)), 3)
+        # Other tasks' histories are separate.
+        self.assertEqual(self.store.tag_history(self.store.create_task("Other", created_at=NOW).id), [])
+
+    def test_tag_history_keeps_a_deleted_tags_name_and_notes_the_deletion(self) -> None:
+        work = self.store.create_tag("Work")
+        home = self.store.create_tag("Home")
+        hour = timedelta(hours=1)
+        moved = self.store.create_task("Moved from Work to Home", created_at=NOW, tag_id=work.id)
+        closed = self.store.create_task("Closed with Home", created_at=NOW, tag_id=home.id)
+        bystander = self.store.create_task("Stays on Work", created_at=NOW, tag_id=work.id)
+        self.store.set_tag(moved.id, home.id, at=NOW + hour)
+        self.store.complete_task(closed.id, NOW + hour)
+
+        self.store.delete_tag(home.id, at=NOW + 2 * hour)
+
+        # The earlier entry still names the tag, but no longer points at its
+        # id, which a later tag could be given.
+        self.assertEqual(
+            self.store.tag_history(moved.id),
+            [
+                TagChange(moved.id, None, NOW + hour, work.id, "Work", None, "Home", TAG_ASSIGNED),
+                TagChange(moved.id, None, NOW + 2 * hour, None, "Home", None, None, TAG_DELETED),
+            ],
+        )
+        # Closed tasks lose the tag too, so they get the entry as well.
+        self.assertEqual(
+            self.store.tag_history(closed.id),
+            [TagChange(closed.id, None, NOW + 2 * hour, None, "Home", None, None, TAG_DELETED)],
+        )
+        self.assertEqual(self.store.tag_history(bystander.id), [])
+
+        reused = self.store.create_tag("Garden")
+        self.assertEqual(reused.id, home.id)  # SQLite reuses the freed id, hence the care above.
+        self.assertEqual(self.store.tag_history(moved.id)[0].to_tag_name, "Home")
+
+        self.store.delete_tag(reused.id)
+        self.assertTrue(self.store.undo())
+        self.assertTrue(self.store.undo())
+        self.assertTrue(self.store.undo())
+        # Back before Home was deleted: its entries point at the tag again.
+        self.assertEqual(len(self.store.tag_history(moved.id)), 1)
+        self.assertEqual(self.store.tag_history(moved.id)[0].to_tag_id, home.id)
+        self.assertEqual(self.store.tag_history(closed.id), [])
+
+    def test_tag_history_of_a_repeating_occurrence_follows_the_tag_it_actually_had(self) -> None:
+        work = self.store.create_tag("Work")
+        home = self.store.create_tag("Home")
+        garden = self.store.create_tag("Garden")
+        start = NOW - timedelta(hours=2)
+        hour = timedelta(hours=1)
+        series = self.store.create_task(
+            "Series", repeat_interval_seconds=3_600, repeat_start_at=start, created_at=start
+        )
+
+        self.store.set_tag(series.id, work.id, at=NOW + hour)  # Series default.
+        # Picking the tag an occurrence already shows does not set it apart.
+        self.store.set_tag(series.id, work.id, occurrence_at=start, at=NOW + 2 * hour)
+        self.store.set_tag(series.id, home.id, occurrence_at=start + hour, at=NOW + 3 * hour)
+        self.store.set_tag(series.id, garden.id, at=NOW + 4 * hour)  # Default again.
+        self.store.set_tag(series.id, None, occurrence_at=start + hour, at=NOW + 5 * hour)
+
+        def summary(occurrence_at: object = None) -> list[tuple[object, ...]]:
+            changes = self.store.tag_history(series.id, occurrence_at=occurrence_at)  # type: ignore[arg-type]
+            return [
+                (change.occurrence_at, change.changed_at - NOW, change.from_tag_name, change.to_tag_name)
+                for change in changes
+            ]
+
+        # The series' own history is the history of its default tag.
+        self.assertEqual(summary(), [(None, hour, None, "Work"), (None, 4 * hour, "Work", "Garden")])
+        # The first occurrence never got its own tag, so it followed both.
+        self.assertEqual(summary(start), summary())
+        current = {task.occurrence_at: task.tag_id for task in self.store.list_visible(NOW, show_successors=True)}
+        self.assertEqual(current[start], garden.id)
+        # The second followed the default until it was tagged on its own;
+        # the later change of the default passed it by.
+        self.assertEqual(
+            summary(start + hour),
+            [
+                (None, hour, None, "Work"),
+                (start + hour, 3 * hour, "Work", "Home"),
+                (start + hour, 5 * hour, "Home", None),
+            ],
+        )
+
+        # Deleting a tag reaches defaults and individually tagged occurrences.
+        self.store.set_tag(series.id, home.id, occurrence_at=start + hour, at=NOW + 6 * hour)
+        self.store.delete_tag(home.id, at=NOW + 7 * hour)
+        self.store.delete_tag(garden.id, at=NOW + 8 * hour)
+        self.assertEqual(summary(start + hour)[-1], (start + hour, 7 * hour, "Home", None))
+        self.assertEqual(summary()[-1], (None, 8 * hour, "Garden", None))
+        self.assertEqual(self.store.tag_history(series.id)[-1].cause, TAG_DELETED)
 
     def test_tag_filter_hides_other_tags_except_tasks_that_are_due(self) -> None:
         work = self.store.create_tag("Work")

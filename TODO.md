@@ -4,6 +4,26 @@
 
 Newest first at the top, then roughly in the order the features were added.
 
+- Added a tag history, as xvade asked on 2026-12-31: every change of a task's
+  tag is recorded with its time, the tag before and the tag after.
+  - Table `tag_changes`, one row per change, written in the same transaction
+    as the change by `set_tag`, `update_task` and `delete_tag`. Rows are never
+    edited afterwards, except that the id of a deleted tag is cleared; the
+    tag's name is stored in the row for that reason (SQLite reuses freed ids).
+  - `cause` says whether the user assigned the tag (`TAG_ASSIGNED`) or the
+    tag was deleted from under the task (`TAG_DELETED`).
+  - Only changes are recorded. Creating a task with a tag is not one: the
+    first tag is the "from" of the oldest entry, or the current tag if there
+    is none. Picking the tag a task already has records nothing.
+  - `TaskStore.tag_history(task_id, occurrence_at=...)` reads it. For one
+    repeating occurrence it returns the series-default changes made before
+    the occurrence was tagged on its own, then the occurrence's own changes.
+    To keep that exact, `set_tag` no longer stores an occurrence tag when the
+    chosen tag is the one the occurrence already shows.
+  - The table is part of the undo snapshots, so undoing a tag change removes
+    its entry and redoing brings it back.
+  - Viewing: **Tag history…** in a row's tag menu opens `TagHistoryDialog`.
+    Closed tasks have a history too, but no row menu to open it from yet.
 - Added the tagging system xvade asked for on 2026-12-31: tags can be created
   and deleted, every task has exactly one tag, repeating occurrences are tagged
   separately from a series default, and the list can be filtered by a set of

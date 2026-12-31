@@ -91,6 +91,12 @@ which counts as a tag of its own.
   shown whatever its tag.
 - A subtask or successor added from a row starts with that row's tag. With
   exactly one tag ticked, a new task starts with that tag.
+- Spoonfeed keeps a tag history for every task: each time a task's tag
+  changes, it records when, from which tag and to which tag, and whether the
+  change happened because the tag was deleted. Choose **Tag history…** at the
+  bottom of a row's tag menu to read it. A repeating occurrence shows the
+  changes of the series' default that it inherited, marked "series default",
+  followed by its own. Undoing a tag change removes its entry.
 
 When **Show successor tasks** is enabled, dependency cues show a successor's
 predecessor (`after: …`) and the successors a task unlocks (`unlocks: …`).
