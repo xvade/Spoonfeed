@@ -81,7 +81,19 @@ Newest first at the top, then roughly in the order the features were added.
 
 Every feature from `PROMPT.md` is implemented. Keep future work focused on UX
 polish, migrations, and expanded test scenarios rather than changing the
-established task rules. Known follow-ups, none of them started:
+established task rules.
+
+Requested by xvade on 2026-12-31, not started:
+
+- [ ] Remove the **+1 hour** / **Next midnight** row button. Put one button in
+  its place that reads **Already done**, and **Won't do** while Shift is held.
+- [ ] Row buttons keep one size whether or not Shift is held: each is always
+  wide enough for either of its two labels.
+- [ ] The task list never scrolls sideways. A task name that does not fit is
+  cut short with "…".
+- [ ] Let the user choose the database file.
+
+Known follow-ups found while reading the code, none of them started:
 
 - [ ] Undo/redo stores a full copy of every table for each change
   (`TaskStore._snapshot`), so memory use grows with the number of changes made
